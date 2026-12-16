@@ -6,7 +6,9 @@ import com.intellij.openapi.diagnostic.logger
 import com.intellij.openapi.project.Project
 import dev.sparsecheckout.model.*
 import git4idea.commands.*
+import git4idea.config.GitExecutable
 import git4idea.config.GitExecutableManager
+import java.io.File
 import java.io.OutputStream
 import java.nio.charset.StandardCharsets
 import java.nio.file.Files
@@ -167,7 +169,7 @@ class GitSparseCheckoutService {
 
         val treeSha = resolveHeadTreeSha(project, repoRoot)
         if (treeSha != null) {
-            val checkoutHandler = GitLineHandler(project, repoRoot, GitCommand.CHECKOUT)
+            val checkoutHandler = GitLineHandler(project, repoRoot.toFile(), GitCommand.CHECKOUT)
             if (!url.isNullOrBlank()) checkoutHandler.setUrl(url)
             val checkoutResult = Git.getInstance().runCommand(checkoutHandler)
             if (!checkoutResult.success()) {
@@ -180,7 +182,7 @@ class GitSparseCheckoutService {
     }
 
     fun listRemoteBranches(project: Project, repoUrl: String, workingDir: Path): List<String> {
-        val handler = GitLineHandler(project, workingDir, GitCommand.LS_REMOTE)
+        val handler = GitLineHandler(project, workingDir.toFile(), GitCommand.LS_REMOTE)
         handler.setSilent(true)
         handler.setUrl(repoUrl)
         handler.addParameters("--heads", repoUrl)
@@ -200,8 +202,7 @@ class GitSparseCheckoutService {
         removedDirs: Set<String>,
     ): DirtyRemovalCheck {
         if (removedDirs.isEmpty()) return DirtyRemovalCheck.CLEAN
-        val executable = GitExecutableManager.getInstance().getExecutable(project, repoRoot)
-        val handler = GitBinaryHandler(repoRoot, executable, GitCommand.STATUS)
+        val handler = createBinaryHandler(project, repoRoot, GitCommand.STATUS)
         handler.setSilent(true)
         handler.addParameters("--porcelain=v1", "-z", "-uall")
         handler.endOptions()
@@ -219,7 +220,7 @@ class GitSparseCheckoutService {
         val normalized = DirectoryTree.normalizePath(directory)
         if (normalized.isEmpty()) return
         val remoteUrl = resolveOriginUrl(project, repoRoot)
-        val handler = GitLineHandler(project, repoRoot, GitSparseCommands.SPARSE_CHECKOUT)
+        val handler = GitLineHandler(project, repoRoot.toFile(), GitSparseCommands.SPARSE_CHECKOUT)
         if (!remoteUrl.isNullOrBlank()) handler.setUrl(remoteUrl)
         handler.addParameters("add", "--stdin")
         handler.setInputProcessor { out: OutputStream ->
@@ -256,7 +257,7 @@ class GitSparseCheckoutService {
     }
 
     fun resolveSparseCheckoutFile(project: Project, repoRoot: Path): Path? {
-        val handler = GitLineHandler(project, repoRoot, GitCommand.REV_PARSE)
+        val handler = GitLineHandler(project, repoRoot.toFile(), GitCommand.REV_PARSE)
         handler.setSilent(true)
         handler.addParameters("--git-path", "info/sparse-checkout")
         val result = Git.getInstance().runCommand(handler)
@@ -284,7 +285,7 @@ class GitSparseCheckoutService {
         filter: PartialCloneFilter,
         onProgressLine: (String) -> Unit,
     ): GitCommandResult {
-        val handler = GitLineHandler(project, options.parentDirectory, GitCommand.CLONE)
+        val handler = GitLineHandler(project, options.parentDirectory.toFile(), GitCommand.CLONE)
         handler.setUrl(options.repositoryUrl)
         handler.addParameters("--progress", "--no-checkout", "--sparse")
         filter.cliValue?.let { handler.addParameters("--filter=$it") }
@@ -303,7 +304,7 @@ class GitSparseCheckoutService {
     }
 
     private fun runSparseInitCone(project: Project, repoRoot: Path, remoteUrl: String?) {
-        val handler = GitLineHandler(project, repoRoot, GitSparseCommands.SPARSE_CHECKOUT)
+        val handler = GitLineHandler(project, repoRoot.toFile(), GitSparseCommands.SPARSE_CHECKOUT)
         if (!remoteUrl.isNullOrBlank()) handler.setUrl(remoteUrl)
         handler.addParameters("init", "--cone")
         val result = Git.getInstance().runCommand(handler)
@@ -323,7 +324,7 @@ class GitSparseCheckoutService {
     ): String {
         val sorted = dirs.map(DirectoryTree::normalizePath).filter { it.isNotEmpty() }.sorted()
         if (sorted.isEmpty()) return ""
-        val handler = GitLineHandler(project, repoRoot, GitSparseCommands.SPARSE_CHECKOUT)
+        val handler = GitLineHandler(project, repoRoot.toFile(), GitSparseCommands.SPARSE_CHECKOUT)
         if (!remoteUrl.isNullOrBlank()) handler.setUrl(remoteUrl)
         handler.addParameters("add", "--stdin")
         handler.setInputProcessor { out: OutputStream ->
@@ -348,7 +349,7 @@ class GitSparseCheckoutService {
         remoteUrl: String?,
     ): String {
         val sorted = dirs.map(DirectoryTree::normalizePath).filter { it.isNotEmpty() }.sorted()
-        val handler = GitLineHandler(project, repoRoot, GitSparseCommands.SPARSE_CHECKOUT)
+        val handler = GitLineHandler(project, repoRoot.toFile(), GitSparseCommands.SPARSE_CHECKOUT)
         if (!remoteUrl.isNullOrBlank()) handler.setUrl(remoteUrl)
         handler.addParameters("set", "--cone")
         if (sorted.isNotEmpty()) {
@@ -372,8 +373,7 @@ class GitSparseCheckoutService {
     private fun loadDirectoryTree(project: Project, repoRoot: Path, treeSha: String): DirectoryTree {
         treeCache[treeSha]?.let { return it }
 
-        val executable = GitExecutableManager.getInstance().getExecutable(project, repoRoot)
-        val handler = GitBinaryHandler(repoRoot, executable, GitCommand.LS_TREE)
+        val handler = createBinaryHandler(project, repoRoot, GitCommand.LS_TREE)
         handler.setSilent(true)
         handler.addParameters("-r", "-d", "-z", "--name-only", treeSha)
 
@@ -390,7 +390,7 @@ class GitSparseCheckoutService {
     }
 
     private fun listSparseCheckoutDirectories(project: Project, repoRoot: Path): Set<String> {
-        val handler = GitLineHandler(project, repoRoot, GitSparseCommands.SPARSE_CHECKOUT)
+        val handler = GitLineHandler(project, repoRoot.toFile(), GitSparseCommands.SPARSE_CHECKOUT)
         handler.setSilent(true)
         handler.addParameters("list")
         val result = Git.getInstance().runCommand(handler)
@@ -402,7 +402,7 @@ class GitSparseCheckoutService {
     }
 
     private fun resolveHeadTreeSha(project: Project, repoRoot: Path): String? {
-        val handler = GitLineHandler(project, repoRoot, GitCommand.REV_PARSE)
+        val handler = GitLineHandler(project, repoRoot.toFile(), GitCommand.REV_PARSE)
         handler.setSilent(true)
         handler.addParameters("--verify", "-q", "HEAD^{tree}")
         val result = Git.getInstance().runCommand(handler)
@@ -411,7 +411,7 @@ class GitSparseCheckoutService {
     }
 
     private fun resolveCurrentBranch(project: Project, repoRoot: Path): String? {
-        val handler = GitLineHandler(project, repoRoot, GitCommand.REV_PARSE)
+        val handler = GitLineHandler(project, repoRoot.toFile(), GitCommand.REV_PARSE)
         handler.setSilent(true)
         handler.addParameters("--abbrev-ref", "HEAD")
         val result = Git.getInstance().runCommand(handler)
@@ -420,7 +420,7 @@ class GitSparseCheckoutService {
     }
 
     private fun resolveOriginUrl(project: Project, repoRoot: Path): String? {
-        val handler = GitLineHandler(project, repoRoot, GitCommand.CONFIG)
+        val handler = GitLineHandler(project, repoRoot.toFile(), GitCommand.CONFIG)
         handler.setSilent(true)
         handler.addParameters("--get", "remote.origin.url")
         val result = Git.getInstance().runCommand(handler)
@@ -429,7 +429,7 @@ class GitSparseCheckoutService {
     }
 
     private fun readBoolConfig(project: Project, repoRoot: Path, key: String): Boolean? {
-        val handler = GitLineHandler(project, repoRoot, GitCommand.CONFIG)
+        val handler = GitLineHandler(project, repoRoot.toFile(), GitCommand.CONFIG)
         handler.setSilent(true)
         handler.addParameters("--bool", "--get", key)
         val result = Git.getInstance().runCommand(handler)
@@ -439,5 +439,38 @@ class GitSparseCheckoutService {
             "false" -> false
             else -> null
         }
+    }
+
+    /**
+     * Bridges the IntelliJ 2024.3 (`File`) and 2025+/2026+ (`Path`) `GitBinaryHandler` constructors
+     * so a single plugin binary runs cleanly across all supported IDE releases.
+     */
+    private fun createBinaryHandler(project: Project, repoRoot: Path, command: GitCommand): GitBinaryHandler {
+        val executable = resolveExecutable(project, repoRoot)
+        val pathCtor = runCatching {
+            GitBinaryHandler::class.java.getConstructor(Path::class.java, GitExecutable::class.java, GitCommand::class.java)
+        }.getOrNull()
+        if (pathCtor != null) {
+            return pathCtor.newInstance(repoRoot, executable, command)
+        }
+        val fileCtor = GitBinaryHandler::class.java.getConstructor(File::class.java, GitExecutable::class.java, GitCommand::class.java)
+        return fileCtor.newInstance(repoRoot.toFile(), executable, command)
+    }
+
+    private fun resolveExecutable(project: Project, repoRoot: Path): GitExecutable {
+        val manager = GitExecutableManager.getInstance()
+        val pathMethod = runCatching {
+            GitExecutableManager::class.java.getMethod("getExecutable", Project::class.java, Path::class.java)
+        }.getOrNull()
+        if (pathMethod != null) {
+            return pathMethod.invoke(manager, project, repoRoot) as GitExecutable
+        }
+        val fileMethod = runCatching {
+            GitExecutableManager::class.java.getMethod("getExecutable", Project::class.java, File::class.java)
+        }.getOrNull()
+        if (fileMethod != null) {
+            return fileMethod.invoke(manager, project, repoRoot.toFile()) as GitExecutable
+        }
+        return manager.getExecutable(project)
     }
 }
