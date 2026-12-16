@@ -1,0 +1,443 @@
+package dev.sparsecheckout.git
+
+import com.intellij.openapi.components.Service
+import com.intellij.openapi.components.service
+import com.intellij.openapi.diagnostic.logger
+import com.intellij.openapi.project.Project
+import dev.sparsecheckout.model.*
+import git4idea.commands.*
+import git4idea.config.GitExecutableManager
+import java.io.OutputStream
+import java.nio.charset.StandardCharsets
+import java.nio.file.Files
+import java.nio.file.Path
+import java.util.Collections
+
+private val LOG = logger<GitSparseCheckoutService>()
+
+/**
+ * Resolves `git sparse-checkout` as a [GitCommand] across IntelliJ 2024.3+ through 2026.x.
+ */
+internal object GitSparseCommands {
+    val SPARSE_CHECKOUT: GitCommand by lazy {
+        // 1. Prefer the public constant when present on newer platform builds.
+        runCatching {
+            GitCommand::class.java.getField("SPARSE_CHECKOUT").get(null) as GitCommand
+        }.getOrElse {
+            // 2. Fall back to GitCommand.write("sparse-checkout") for 2024.3 builds if absent.
+            val writeMethod = GitCommand::class.java.getDeclaredMethod("write", String::class.java)
+            writeMethod.isAccessible = true
+            writeMethod.invoke(null, "sparse-checkout") as GitCommand
+        }
+    }
+}
+
+/**
+ * Executes Git sparse-checkout (--cone) operations through Git4Idea so that user Git path,
+ * SSH askpass, credential helpers, and WSL configuration are inherited automatically.
+ */
+@Service(Service.Level.APP)
+class GitSparseCheckoutService {
+
+    companion object {
+        private const val MAX_CACHED_TREES = 16
+
+        fun getInstance(): GitSparseCheckoutService = service()
+    }
+
+    private val treeCache: MutableMap<String, DirectoryTree> = Collections.synchronizedMap(
+        object : LinkedHashMap<String, DirectoryTree>(MAX_CACHED_TREES + 1, 0.75f, true) {
+            override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, DirectoryTree>?): Boolean {
+                return size > MAX_CACHED_TREES
+            }
+        }
+    )
+
+    fun inspectRepository(project: Project, repoRoot: Path): SparseRepoSnapshot {
+        val treeSha = resolveHeadTreeSha(project, repoRoot)
+        val branchName = resolveCurrentBranch(project, repoRoot)
+
+        if (treeSha == null) {
+            return SparseRepoSnapshot(
+                repoRoot = repoRoot,
+                branchName = branchName,
+                treeSha = null,
+                mode = SparseRepoMode.EMPTY_REPO,
+                directoryTree = DirectoryTree.EMPTY,
+                activeConePaths = emptySet(),
+            )
+        }
+
+        val directoryTree = loadDirectoryTree(project, repoRoot, treeSha)
+        val sparseEnabled = readBoolConfig(project, repoRoot, "core.sparseCheckout") ?: false
+        if (!sparseEnabled) {
+            return SparseRepoSnapshot(
+                repoRoot = repoRoot,
+                branchName = branchName,
+                treeSha = treeSha,
+                mode = SparseRepoMode.DISABLED,
+                directoryTree = directoryTree,
+                activeConePaths = emptySet(),
+            )
+        }
+
+        val coneEnabled = readBoolConfig(project, repoRoot, "core.sparseCheckoutCone") ?: true
+        if (!coneEnabled) {
+            return SparseRepoSnapshot(
+                repoRoot = repoRoot,
+                branchName = branchName,
+                treeSha = treeSha,
+                mode = SparseRepoMode.NON_CONE,
+                directoryTree = directoryTree,
+                activeConePaths = emptySet(),
+            )
+        }
+
+        val activePaths = listSparseCheckoutDirectories(project, repoRoot)
+        return SparseRepoSnapshot(
+            repoRoot = repoRoot,
+            branchName = branchName,
+            treeSha = treeSha,
+            mode = SparseRepoMode.CONE,
+            directoryTree = directoryTree,
+            activeConePaths = ConeSelectionEngine.normalize(activePaths),
+        )
+    }
+
+    fun cloneMetadata(
+        project: Project,
+        options: SparseCloneOptions,
+        onProgressLine: (String) -> Unit = {},
+    ): CloneMetadataResult {
+        val targetDir = options.targetDirectory
+        Files.createDirectories(options.parentDirectory)
+
+        var usedFilter = options.filter
+        var fellBack = false
+
+        val firstAttempt = runCloneCommand(project, options, usedFilter, onProgressLine)
+        if (!firstAttempt.success()) {
+            val stderr = firstAttempt.errorOutputAsJoinedString
+            if (usedFilter != PartialCloneFilter.NONE && GitOutputParsers.isPartialCloneUnsupportedError(stderr)) {
+                LOG.info("Remote server rejected --filter=${usedFilter.cliValue}; retrying standard sparse clone.")
+                deleteDirectoryQuietly(targetDir)
+                usedFilter = PartialCloneFilter.NONE
+                fellBack = true
+                val fallbackAttempt = runCloneCommand(project, options, usedFilter, onProgressLine)
+                if (!fallbackAttempt.success()) {
+                    deleteDirectoryQuietly(targetDir)
+                    throw SparseCheckoutException(
+                        message = "Git clone failed: ${fallbackAttempt.errorOutputAsJoinedString.ifBlank { "unknown error" }}",
+                        stderr = fallbackAttempt.errorOutputAsJoinedString,
+                    )
+                }
+            } else {
+                deleteDirectoryQuietly(targetDir)
+                throw SparseCheckoutException(
+                    message = "Git clone failed: ${stderr.ifBlank { "unknown error" }}",
+                    stderr = stderr,
+                )
+            }
+        }
+
+        val treeSha = resolveHeadTreeSha(project, targetDir)
+        val directoryTree = if (treeSha != null) {
+            loadDirectoryTree(project, targetDir, treeSha)
+        } else {
+            DirectoryTree.EMPTY
+        }
+
+        return CloneMetadataResult(
+            targetDirectory = targetDir,
+            usedFilter = usedFilter,
+            fellBackFromFilter = fellBack,
+            directoryTree = directoryTree,
+        )
+    }
+
+    fun finalizeSparseClone(
+        project: Project,
+        repoRoot: Path,
+        selectedDirs: Set<String>,
+        remoteUrl: String? = null,
+    ) {
+        val url = remoteUrl ?: resolveOriginUrl(project, repoRoot)
+        runSparseInitCone(project, repoRoot, url)
+        runSparseSet(project, repoRoot, selectedDirs, url)
+
+        val treeSha = resolveHeadTreeSha(project, repoRoot)
+        if (treeSha != null) {
+            val checkoutHandler = GitLineHandler(project, repoRoot, GitCommand.CHECKOUT)
+            if (!url.isNullOrBlank()) checkoutHandler.setUrl(url)
+            val checkoutResult = Git.getInstance().runCommand(checkoutHandler)
+            if (!checkoutResult.success()) {
+                throw SparseCheckoutException(
+                    message = "Git checkout failed: ${checkoutResult.errorOutputAsJoinedString}",
+                    stderr = checkoutResult.errorOutputAsJoinedString,
+                )
+            }
+        }
+    }
+
+    fun listRemoteBranches(project: Project, repoUrl: String, workingDir: Path): List<String> {
+        val handler = GitLineHandler(project, workingDir, GitCommand.LS_REMOTE)
+        handler.setSilent(true)
+        handler.setUrl(repoUrl)
+        handler.addParameters("--heads", repoUrl)
+        val result = Git.getInstance().runCommand(handler)
+        if (!result.success()) {
+            throw SparseCheckoutException(
+                message = "Could not fetch branches: ${result.errorOutputAsJoinedString}",
+                stderr = result.errorOutputAsJoinedString,
+            )
+        }
+        return GitOutputParsers.parseRemoteBranches(result.output)
+    }
+
+    fun checkDirtyBeforeRemoval(
+        project: Project,
+        repoRoot: Path,
+        removedDirs: Set<String>,
+    ): DirtyRemovalCheck {
+        if (removedDirs.isEmpty()) return DirtyRemovalCheck.CLEAN
+        val executable = GitExecutableManager.getInstance().getExecutable(project, repoRoot)
+        val handler = GitBinaryHandler(repoRoot, executable, GitCommand.STATUS)
+        handler.setSilent(true)
+        handler.addParameters("--porcelain=v1", "-z", "-uall")
+        handler.endOptions()
+        handler.addParameters(removedDirs.sorted())
+
+        val bytes = try {
+            handler.run()
+        } catch (e: Exception) {
+            throw SparseCheckoutException("Failed to inspect git status before removing folders: ${e.message}", cause = e)
+        }
+        return GitOutputParsers.parsePorcelainStatusNullSeparated(bytes)
+    }
+
+    fun addSingleDirectory(project: Project, repoRoot: Path, directory: String) {
+        val normalized = DirectoryTree.normalizePath(directory)
+        if (normalized.isEmpty()) return
+        val remoteUrl = resolveOriginUrl(project, repoRoot)
+        val handler = GitLineHandler(project, repoRoot, GitSparseCommands.SPARSE_CHECKOUT)
+        if (!remoteUrl.isNullOrBlank()) handler.setUrl(remoteUrl)
+        handler.addParameters("add", "--stdin")
+        handler.setInputProcessor { out: OutputStream ->
+            out.write("$normalized\n".toByteArray(StandardCharsets.UTF_8))
+            out.flush()
+        }
+        val result = Git.getInstance().runCommand(handler)
+        if (!result.success()) {
+            throw SparseCheckoutException(
+                message = "Failed to add '$normalized' to sparse-checkout: ${result.errorOutputAsJoinedString}",
+                stderr = result.errorOutputAsJoinedString,
+            )
+        }
+    }
+
+    fun applySelection(project: Project, repoRoot: Path, diff: SelectionDiff): String {
+        if (!diff.hasChanges) return ""
+        val remoteUrl = resolveOriginUrl(project, repoRoot)
+        return if (diff.isPurelyAdditive) {
+            runSparseAdd(project, repoRoot, diff.addedPaths, remoteUrl)
+        } else {
+            runSparseSet(project, repoRoot, diff.targetConePaths, remoteUrl)
+        }
+    }
+
+    fun enableSparseCheckout(project: Project, repoRoot: Path, selectedDirs: Set<String>): String {
+        val remoteUrl = resolveOriginUrl(project, repoRoot)
+        runSparseInitCone(project, repoRoot, remoteUrl)
+        return runSparseSet(project, repoRoot, selectedDirs, remoteUrl)
+    }
+
+    fun convertNonConeToCone(project: Project, repoRoot: Path, selectedDirs: Set<String>): String {
+        return enableSparseCheckout(project, repoRoot, selectedDirs)
+    }
+
+    fun resolveSparseCheckoutFile(project: Project, repoRoot: Path): Path? {
+        val handler = GitLineHandler(project, repoRoot, GitCommand.REV_PARSE)
+        handler.setSilent(true)
+        handler.addParameters("--git-path", "info/sparse-checkout")
+        val result = Git.getInstance().runCommand(handler)
+        if (!result.success()) return null
+        val rel = result.outputAsJoinedString.trim()
+        if (rel.isEmpty()) return null
+        val path = Path.of(rel)
+        return if (path.isAbsolute) path else repoRoot.resolve(path).normalize()
+    }
+
+    fun deleteDirectoryQuietly(dir: Path) {
+        if (!Files.exists(dir)) return
+        runCatching {
+            Files.walk(dir).use { stream ->
+                stream.sorted(Comparator.reverseOrder()).forEach { Files.deleteIfExists(it) }
+            }
+        }.onFailure {
+            LOG.warn("Failed to clean up directory $dir", it)
+        }
+    }
+
+    private fun runCloneCommand(
+        project: Project,
+        options: SparseCloneOptions,
+        filter: PartialCloneFilter,
+        onProgressLine: (String) -> Unit,
+    ): GitCommandResult {
+        val handler = GitLineHandler(project, options.parentDirectory, GitCommand.CLONE)
+        handler.setUrl(options.repositoryUrl)
+        handler.addParameters("--progress", "--no-checkout", "--sparse")
+        filter.cliValue?.let { handler.addParameters("--filter=$it") }
+        options.branch?.trim()?.takeIf { it.isNotEmpty() }?.let {
+            handler.addParameters("--branch", it)
+        }
+        options.depth?.takeIf { it > 0 }?.let {
+            handler.addParameters("--depth", it.toString())
+        }
+        handler.endOptions()
+        handler.addParameters(options.repositoryUrl, options.directoryName)
+        handler.addLineListener { line, _ ->
+            if (line.isNotBlank()) onProgressLine(line.trim())
+        }
+        return Git.getInstance().runCommand(handler)
+    }
+
+    private fun runSparseInitCone(project: Project, repoRoot: Path, remoteUrl: String?) {
+        val handler = GitLineHandler(project, repoRoot, GitSparseCommands.SPARSE_CHECKOUT)
+        if (!remoteUrl.isNullOrBlank()) handler.setUrl(remoteUrl)
+        handler.addParameters("init", "--cone")
+        val result = Git.getInstance().runCommand(handler)
+        if (!result.success()) {
+            throw SparseCheckoutException(
+                message = "Failed to initialize sparse-checkout (--cone): ${result.errorOutputAsJoinedString}",
+                stderr = result.errorOutputAsJoinedString,
+            )
+        }
+    }
+
+    private fun runSparseAdd(
+        project: Project,
+        repoRoot: Path,
+        dirs: Set<String>,
+        remoteUrl: String?,
+    ): String {
+        val sorted = dirs.map(DirectoryTree::normalizePath).filter { it.isNotEmpty() }.sorted()
+        if (sorted.isEmpty()) return ""
+        val handler = GitLineHandler(project, repoRoot, GitSparseCommands.SPARSE_CHECKOUT)
+        if (!remoteUrl.isNullOrBlank()) handler.setUrl(remoteUrl)
+        handler.addParameters("add", "--stdin")
+        handler.setInputProcessor { out: OutputStream ->
+            val payload = sorted.joinToString(separator = "\n", postfix = "\n")
+            out.write(payload.toByteArray(StandardCharsets.UTF_8))
+            out.flush()
+        }
+        val result = Git.getInstance().runCommand(handler)
+        if (!result.success()) {
+            throw SparseCheckoutException(
+                message = "Failed to add folders to sparse-checkout: ${result.errorOutputAsJoinedString}",
+                stderr = result.errorOutputAsJoinedString,
+            )
+        }
+        return result.errorOutputAsJoinedString
+    }
+
+    private fun runSparseSet(
+        project: Project,
+        repoRoot: Path,
+        dirs: Set<String>,
+        remoteUrl: String?,
+    ): String {
+        val sorted = dirs.map(DirectoryTree::normalizePath).filter { it.isNotEmpty() }.sorted()
+        val handler = GitLineHandler(project, repoRoot, GitSparseCommands.SPARSE_CHECKOUT)
+        if (!remoteUrl.isNullOrBlank()) handler.setUrl(remoteUrl)
+        handler.addParameters("set", "--cone")
+        if (sorted.isNotEmpty()) {
+            handler.addParameters("--stdin")
+            handler.setInputProcessor { out: OutputStream ->
+                val payload = sorted.joinToString(separator = "\n", postfix = "\n")
+                out.write(payload.toByteArray(StandardCharsets.UTF_8))
+                out.flush()
+            }
+        }
+        val result = Git.getInstance().runCommand(handler)
+        if (!result.success()) {
+            throw SparseCheckoutException(
+                message = "Failed to update sparse-checkout set: ${result.errorOutputAsJoinedString}",
+                stderr = result.errorOutputAsJoinedString,
+            )
+        }
+        return result.errorOutputAsJoinedString
+    }
+
+    private fun loadDirectoryTree(project: Project, repoRoot: Path, treeSha: String): DirectoryTree {
+        treeCache[treeSha]?.let { return it }
+
+        val executable = GitExecutableManager.getInstance().getExecutable(project, repoRoot)
+        val handler = GitBinaryHandler(repoRoot, executable, GitCommand.LS_TREE)
+        handler.setSilent(true)
+        handler.addParameters("-r", "-d", "-z", "--name-only", treeSha)
+
+        val rawBytes = try {
+            handler.run()
+        } catch (e: Exception) {
+            throw SparseCheckoutException("Failed to list repository directories via git ls-tree: ${e.message}", cause = e)
+        }
+
+        val paths = GitOutputParsers.parseLsTreeNullSeparated(rawBytes)
+        val tree = DirectoryTree.fromPaths(paths)
+        treeCache[treeSha] = tree
+        return tree
+    }
+
+    private fun listSparseCheckoutDirectories(project: Project, repoRoot: Path): Set<String> {
+        val handler = GitLineHandler(project, repoRoot, GitSparseCommands.SPARSE_CHECKOUT)
+        handler.setSilent(true)
+        handler.addParameters("list")
+        val result = Git.getInstance().runCommand(handler)
+        if (!result.success()) {
+            LOG.warn("git sparse-checkout list failed: ${result.errorOutputAsJoinedString}")
+            return emptySet()
+        }
+        return GitOutputParsers.parseSparseCheckoutList(result.output)
+    }
+
+    private fun resolveHeadTreeSha(project: Project, repoRoot: Path): String? {
+        val handler = GitLineHandler(project, repoRoot, GitCommand.REV_PARSE)
+        handler.setSilent(true)
+        handler.addParameters("--verify", "-q", "HEAD^{tree}")
+        val result = Git.getInstance().runCommand(handler)
+        if (!result.success()) return null
+        return result.outputAsJoinedString.trim().ifEmpty { null }
+    }
+
+    private fun resolveCurrentBranch(project: Project, repoRoot: Path): String? {
+        val handler = GitLineHandler(project, repoRoot, GitCommand.REV_PARSE)
+        handler.setSilent(true)
+        handler.addParameters("--abbrev-ref", "HEAD")
+        val result = Git.getInstance().runCommand(handler)
+        if (!result.success()) return null
+        return result.outputAsJoinedString.trim().ifEmpty { null }
+    }
+
+    private fun resolveOriginUrl(project: Project, repoRoot: Path): String? {
+        val handler = GitLineHandler(project, repoRoot, GitCommand.CONFIG)
+        handler.setSilent(true)
+        handler.addParameters("--get", "remote.origin.url")
+        val result = Git.getInstance().runCommand(handler)
+        if (!result.success()) return null
+        return result.outputAsJoinedString.trim().ifEmpty { null }
+    }
+
+    private fun readBoolConfig(project: Project, repoRoot: Path, key: String): Boolean? {
+        val handler = GitLineHandler(project, repoRoot, GitCommand.CONFIG)
+        handler.setSilent(true)
+        handler.addParameters("--bool", "--get", key)
+        val result = Git.getInstance().runCommand(handler)
+        if (!result.success()) return null
+        return when (result.outputAsJoinedString.trim().lowercase()) {
+            "true" -> true
+            "false" -> false
+            else -> null
+        }
+    }
+}

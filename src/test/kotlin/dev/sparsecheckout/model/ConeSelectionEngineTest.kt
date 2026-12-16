@@ -1,0 +1,135 @@
+package dev.sparsecheckout.model
+
+import org.junit.jupiter.api.Assertions.*
+import org.junit.jupiter.api.Test
+
+class ConeSelectionEngineTest {
+
+    private val sampleTree = DirectoryTree.fromPaths(
+        listOf(
+            "services/auth",
+            "services/billing/api",
+            "services/billing/core",
+            "services/billing/worker",
+            "services/orders",
+            "libs/common",
+            "libs/logging",
+            "docs",
+        )
+    )
+
+    @Test
+    fun `normalize collapses redundant descendants and cleans slashes`() {
+        val normalized = ConeSelectionEngine.normalize(
+            setOf("/services/", "services/billing/api", "libs/common/", "")
+        )
+        assertEquals(setOf("services", "libs/common"), normalized)
+    }
+
+    @Test
+    fun `checkStateOf reports checked, indeterminate, and unchecked accurately`() {
+        val state = ConeSelectionState.fromRoots(setOf("services/billing"))
+
+        assertEquals(CheckState.INDETERMINATE, state.checkStateOf("services"))
+        assertEquals(CheckState.CHECKED, state.checkStateOf("services/billing"))
+        assertEquals(CheckState.CHECKED, state.checkStateOf("services/billing/api"))
+        assertEquals(CheckState.UNCHECKED, state.checkStateOf("services/orders"))
+        assertEquals(CheckState.UNCHECKED, state.checkStateOf("libs"))
+    }
+
+    @Test
+    fun `selecting parent replaces previously selected children`() {
+        val initial = ConeSelectionState.fromRoots(setOf("services/auth", "services/billing/api"))
+        val updated = ConeSelectionEngine.select("services", initial)
+
+        assertEquals(setOf("services"), updated.selectedRoots)
+        assertEquals(CheckState.CHECKED, updated.checkStateOf("services/orders"))
+    }
+
+    @Test
+    fun `unchecking child of checked parent performs 1-level sibling expansion`() {
+        val initial = ConeSelectionState.fromRoots(setOf("services"))
+        val updated = ConeSelectionEngine.deselect("services/orders", initial, sampleTree)
+
+        assertEquals(setOf("services/auth", "services/billing"), updated.selectedRoots)
+        assertEquals(CheckState.INDETERMINATE, updated.checkStateOf("services"))
+        assertEquals(CheckState.UNCHECKED, updated.checkStateOf("services/orders"))
+        assertEquals(CheckState.CHECKED, updated.checkStateOf("services/billing/api"))
+    }
+
+    @Test
+    fun `unchecking deep descendant expands siblings along full ancestor chain`() {
+        val initial = ConeSelectionState.fromRoots(setOf("services"))
+        val updated = ConeSelectionEngine.deselect("services/billing/worker", initial, sampleTree)
+
+        assertEquals(
+            setOf(
+                "services/auth",
+                "services/orders",
+                "services/billing/api",
+                "services/billing/core",
+            ),
+            updated.selectedRoots,
+        )
+        assertEquals(CheckState.INDETERMINATE, updated.checkStateOf("services"))
+        assertEquals(CheckState.INDETERMINATE, updated.checkStateOf("services/billing"))
+        assertEquals(CheckState.UNCHECKED, updated.checkStateOf("services/billing/worker"))
+        assertEquals(CheckState.CHECKED, updated.checkStateOf("services/billing/api"))
+    }
+
+    @Test
+    fun `deselecting indeterminate parent clears entire subtree`() {
+        val initial = ConeSelectionState.fromRoots(setOf("services/billing/api", "services/auth", "docs"))
+        val updated = ConeSelectionEngine.deselect("services", initial, sampleTree)
+
+        assertEquals(setOf("docs"), updated.selectedRoots)
+        assertEquals(CheckState.UNCHECKED, updated.checkStateOf("services"))
+    }
+
+    @Test
+    fun `toggle on indeterminate node selects full node`() {
+        val initial = ConeSelectionState.fromRoots(setOf("services/auth"))
+        val updated = ConeSelectionEngine.toggle("services", initial, sampleTree)
+
+        assertEquals(setOf("services"), updated.selectedRoots)
+    }
+
+    @Test
+    fun `computeDiff reports minimal removed directory on sibling expansion`() {
+        val baseline = ConeSelectionState.fromRoots(setOf("services"))
+        val target = ConeSelectionEngine.deselect("services/orders", baseline, sampleTree)
+
+        val diff = ConeSelectionEngine.computeDiff(baseline, target, sampleTree)
+
+        assertTrue(diff.hasChanges)
+        assertFalse(diff.isPurelyAdditive)
+        assertEquals(emptySet<String>(), diff.addedPaths)
+        assertEquals(setOf("services/orders"), diff.removedPaths)
+        assertEquals(setOf("services/auth", "services/billing"), diff.targetConePaths)
+    }
+
+    @Test
+    fun `computeDiff reports purely additive when only adding new folders`() {
+        val baseline = ConeSelectionState.fromRoots(setOf("services/auth"))
+        val target = ConeSelectionEngine.select("libs/core", ConeSelectionEngine.select("docs", baseline))
+
+        val diff = ConeSelectionEngine.computeDiff(baseline, target, sampleTree)
+
+        assertTrue(diff.hasChanges)
+        assertTrue(diff.isPurelyAdditive)
+        assertEquals(setOf("docs", "libs/core"), diff.addedPaths)
+        assertEquals(emptySet<String>(), diff.removedPaths)
+    }
+
+    @Test
+    fun `computeDiff when promoting partial parent to full parent lists only newly added siblings`() {
+        val baseline = ConeSelectionState.fromRoots(setOf("services/auth"))
+        val target = ConeSelectionEngine.select("services", baseline)
+
+        val diff = ConeSelectionEngine.computeDiff(baseline, target, sampleTree)
+
+        assertTrue(diff.isPurelyAdditive)
+        assertEquals(setOf("services/billing", "services/orders"), diff.addedPaths)
+        assertEquals(emptySet<String>(), diff.removedPaths)
+    }
+}

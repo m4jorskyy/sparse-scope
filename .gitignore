@@ -1,0 +1,9 @@
+.gradle/
+.idea/
+.intellijPlatform/
+build/
+out/
+*.iml
+*.iws
+*.ipr
+.DS_Store

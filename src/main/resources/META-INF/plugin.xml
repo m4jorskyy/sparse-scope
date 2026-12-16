@@ -1,0 +1,37 @@
+<idea-plugin>
+    <id>dev.sparsescope</id>
+    <name>SparseScope</name>
+    <vendor url="https://github.com/m4jorskyy/sparse-scope">m4jorskyy</vendor>
+
+    <depends>com.intellij.modules.platform</depends>
+    <depends>Git4Idea</depends>
+
+    <extensions defaultExtensionNs="com.intellij">
+        <toolWindow
+                id="SparseScope"
+                anchor="left"
+                secondary="false"
+                icon="/icons/sparseCheckout.svg"
+                factoryClass="dev.sparsecheckout.ui.SparseCheckoutToolWindowFactory"/>
+
+        <openapi.vcs.ui.cloneDialog.VcsCloneDialogExtension
+                id="dev.sparsecheckout.clone.SparseCloneDialogExtension"
+                implementation="dev.sparsecheckout.clone.SparseCloneDialogExtension"/>
+
+        <notificationGroup
+                id="Git Sparse Checkout"
+                displayType="BALLOON"
+                isLogByDefault="true"/>
+    </extensions>
+
+    <actions>
+        <action
+                id="dev.sparsecheckout.clone.CloneSparseRepositoryAction"
+                class="dev.sparsecheckout.clone.CloneSparseRepositoryAction"
+                text="Clone with SparseScope (Sparse Checkout)..."
+                description="Clone a Git repository using sparse-checkout (--cone mode) and select initial folders"
+                icon="/icons/sparseCheckout.svg">
+            <add-to-group group-id="Git.MainMenu" anchor="after" relative-to-action="Git.Clone"/>
+        </action>
+    </actions>
+</idea-plugin>

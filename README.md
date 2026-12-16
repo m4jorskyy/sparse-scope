@@ -1,0 +1,41 @@
+# SparseScope
+
+**SparseScope** is a JetBrains IDE plugin (IntelliJ IDEA, WebStorm, PyCharm, GoLand, Rider, PhpStorm, CLion — **2024.3+**) for cloning Git repositories with `sparse-checkout` (`--cone` mode), browsing excluded folders, searching them with `Ctrl+F` / `Cmd+F`, and adding or removing directories safely inside the IDE.
+
+## Features
+
+- **2-Step Sparse Clone** (*Get from VCS -> SparseScope (Git Sparse)* and *Git -> Clone with SparseScope (Sparse Checkout)...*):
+  1. Downloads metadata with `--no-checkout --sparse --filter=blob:none` by default (automatically falls back if the remote server does not support `--filter`), with collapsible *Advanced Options* for partial-clone filter (`blob:none` / `tree:0` / full), remote branch lookup (`git ls-remote`), and `--depth`.
+  2. Opens a folder picker with live `Ctrl+F` / `Cmd+F` search so you choose initial directories before checkout and project import. Canceling automatically cleans up the target directory.
+- **Dedicated `SparseScope` Tool Window**:
+  - Displays the full folder hierarchy from `HEAD` (`git ls-tree -r -d -z`, cached by `HEAD^{tree}` SHA) with clear visual distinction between checked-out and excluded folders.
+  - Instant `Ctrl+F` / `Cmd+F` path search with match highlighting, *Compact Middle Paths*, quick status filters (`All` / `Checked-out` / `Excluded`), and a 250-node auto-expand cap for large monorepos (up to ~50k folders).
+  - **Hybrid add/remove workflow**: 1-click inline `+` button (or context menu / `Ctrl+Enter`) for immediate folder addition, plus tri-state checkboxes + **Apply** bar for batched additions and removals.
+  - **Automatic `--cone` sibling expansion**: unchecking a child of an included parent automatically replaces the parent rule with the remaining sibling folders.
+  - **Dirty-file removal safety**: inspects `git status --porcelain=v1 -z -uall` before excluding folders, warns with the list of uncommitted files, and never deletes untracked/ignored files.
+  - Works in normal Git repos (*Enable Sparse Checkout...*), detects legacy `non-cone` repos safely, and supports multi-root Git projects.
+
+## Build & Run
+
+Requires JDK 21+ (or a bundled JetBrains Runtime).
+
+```bash
+# Run unit and real-Git integration tests
+./gradlew test
+
+# Launch a sandboxed JetBrains IDE with SparseScope installed
+./gradlew runIde
+
+# Build an installable plugin ZIP (build/distributions/sparse-scope-*.zip)
+./gradlew buildPlugin
+```
+
+To build locally against an installed JetBrains IDE without downloading an IDE distribution:
+
+```bash
+./gradlew test buildPlugin -PlocalIdePath="/Applications/IntelliJ IDEA.app"
+```
+
+## License
+
+[MIT](LICENSE)
