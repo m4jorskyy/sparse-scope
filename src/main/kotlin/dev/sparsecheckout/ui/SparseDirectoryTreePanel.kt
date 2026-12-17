@@ -382,10 +382,7 @@ class SparseDirectoryTreePanel(
     private fun selectCurrentMatches() {
         val matches = lastDirectMatchPaths
         if (matches.isEmpty()) return
-        var next = pendingSelection
-        for (path in matches) {
-            next = ConeSelectionEngine.select(path, next)
-        }
+        val next = ConeSelectionEngine.selectAll(matches, pendingSelection)
         if (next.selectedRoots != pendingSelection.selectedRoots) {
             pendingSelection = next
             scheduleRebuild(immediate = true, preserveExpansion = true)
@@ -444,11 +441,13 @@ class SparseDirectoryTreePanel(
                     searchQuery = snapshotQuery,
                     compactMiddlePaths = snapshotCompact,
                 )
+                // Build Swing node wrappers off EDT so large monorepo trees don't stall the UI thread.
+                val prebuiltRoots = result.roots.map { toSwingNode(it) }
                 // Use ModalityState.any() so updates execute inside modal DialogWrappers (e.g. Clone Step 2).
                 ApplicationManager.getApplication().invokeLater(
                     {
                         if (disposed || rebuildGeneration.get() != generation) return@invokeLater
-                        applyTreeResult(result, snapshotQuery, preserveExpansion)
+                        applyTreeResult(result, snapshotQuery, preserveExpansion, prebuiltRoots)
                     },
                     ModalityState.any(),
                 )
@@ -461,13 +460,20 @@ class SparseDirectoryTreePanel(
         result: CompactTreeResult,
         query: String,
         preserveExpansion: Boolean,
+        prebuiltRoots: List<DefaultMutableTreeNode>? = null,
     ) {
         val previouslyExpanded = if (preserveExpansion) collectExpandedPaths() else emptySet()
         val previouslySelected = selectedDisplayNode()?.fullPath
 
         rootTreeNode.removeAllChildren()
-        for (root in result.roots) {
-            rootTreeNode.add(toSwingNode(root))
+        if (prebuiltRoots != null) {
+            for (swingRoot in prebuiltRoots) {
+                rootTreeNode.add(swingRoot)
+            }
+        } else {
+            for (root in result.roots) {
+                rootTreeNode.add(toSwingNode(root))
+            }
         }
         treeModel.reload()
 

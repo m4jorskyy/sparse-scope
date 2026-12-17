@@ -122,7 +122,7 @@ class ConeSelectionEngineTest {
     }
 
     @Test
-    fun `computeDiff when promoting partial parent to full parent lists only newly added siblings`() {
+    fun `computeDiff when promoting partial parent to full parent lists only newly added siblings and minimal addedConeRoots`() {
         val baseline = ConeSelectionState.fromRoots(setOf("services/auth"))
         val target = ConeSelectionEngine.select("services", baseline)
 
@@ -130,6 +130,34 @@ class ConeSelectionEngineTest {
 
         assertTrue(diff.isPurelyAdditive)
         assertEquals(setOf("services/billing", "services/orders"), diff.addedPaths)
+        assertEquals(setOf("services"), diff.addedConeRoots)
+        assertEquals(setOf("services"), diff.targetConePaths)
         assertEquals(emptySet<String>(), diff.removedPaths)
+    }
+
+    @Test
+    fun `promoting root folder with 500 siblings keeps addedConeRoots as single root`() {
+        val paths = (0 until 500).map { "monorepo/svc_%03d".format(it) }
+        val largeTree = DirectoryTree.fromPaths(paths)
+        val baseline = ConeSelectionState.fromRoots(setOf("monorepo/svc_000"))
+        val target = ConeSelectionEngine.select("monorepo", baseline)
+
+        val diff = ConeSelectionEngine.computeDiff(baseline, target, largeTree)
+
+        assertTrue(diff.isPurelyAdditive)
+        assertEquals(499, diff.addedPaths.size)
+        assertEquals(setOf("monorepo"), diff.addedConeRoots)
+        assertEquals(setOf("monorepo"), diff.targetConePaths)
+    }
+
+    @Test
+    fun `selectAll collapses overlapping descendants into canonical roots in one pass`() {
+        val baseline = ConeSelectionState.fromRoots(setOf("services/auth"))
+        val updated = ConeSelectionEngine.selectAll(
+            listOf("services", "services/billing/api", "docs", "libs/common"),
+            baseline,
+        )
+
+        assertEquals(setOf("services", "docs", "libs/common"), updated.selectedRoots)
     }
 }

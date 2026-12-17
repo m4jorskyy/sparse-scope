@@ -73,6 +73,7 @@ data class SelectionDiff(
     val addedPaths: Set<String>,
     val removedPaths: Set<String>,
     val isPurelyAdditive: Boolean,
+    val addedConeRoots: Set<String> = addedPaths,
 ) {
     val hasChanges: Boolean get() = addedPaths.isNotEmpty() || removedPaths.isNotEmpty()
 }

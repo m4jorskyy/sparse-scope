@@ -92,6 +92,20 @@ object ConeSelectionEngine {
         return ConeSelectionState.fromRoots(next)
     }
 
+    fun selectAll(paths: Iterable<String>, current: ConeSelectionState): ConeSelectionState {
+        val combined = LinkedHashSet(current.selectedRoots)
+        var changed = false
+        for (raw in paths) {
+            val normalized = DirectoryTree.normalizePath(raw)
+            if (normalized.isNotEmpty() && !current.isChecked(normalized)) {
+                if (combined.add(normalized)) {
+                    changed = true
+                }
+            }
+        }
+        return if (changed) ConeSelectionState.fromRoots(combined) else current
+    }
+
     fun deselect(path: String, current: ConeSelectionState, tree: DirectoryTree): ConeSelectionState {
         val normalized = DirectoryTree.normalizePath(path)
         if (normalized.isEmpty()) return current
@@ -152,6 +166,7 @@ object ConeSelectionEngine {
                 addedPaths = emptySet(),
                 removedPaths = emptySet(),
                 isPurelyAdditive = false,
+                addedConeRoots = emptySet(),
             )
         }
 
@@ -216,12 +231,18 @@ object ConeSelectionEngine {
 
         val isPurelyAdditive = removed.isEmpty() && added.isNotEmpty() &&
             baseline.selectedRoots.all { target.isChecked(it) }
+        val addedConeRoots = if (isPurelyAdditive) {
+            target.selectedRoots.filterTo(LinkedHashSet()) { it !in baseline.selectedRoots }
+        } else {
+            emptySet()
+        }
 
         return SelectionDiff(
             targetConePaths = target.selectedRoots,
             addedPaths = added,
             removedPaths = removed,
             isPurelyAdditive = isPurelyAdditive,
+            addedConeRoots = addedConeRoots,
         )
     }
 

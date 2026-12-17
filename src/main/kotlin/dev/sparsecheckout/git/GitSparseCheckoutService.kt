@@ -4,6 +4,7 @@ import com.intellij.openapi.components.Service
 import com.intellij.openapi.components.service
 import com.intellij.openapi.diagnostic.logger
 import com.intellij.openapi.project.Project
+import com.intellij.openapi.util.SystemInfo
 import dev.sparsecheckout.model.*
 import git4idea.commands.*
 import git4idea.config.GitExecutable
@@ -30,6 +31,24 @@ internal object GitSparseCommands {
             writeMethod.invoke(null, "sparse-checkout") as GitCommand
         }
     }
+
+    /**
+     * Read-only `sparse-checkout` command (for `git sparse-checkout list`) using optional/read locking
+     * so inspecting the active set never stalls behind background IDE Git operations on the write lock.
+     */
+    val SPARSE_CHECKOUT_READ: GitCommand by lazy {
+        runCatching {
+            val readOpt = GitCommand::class.java.getDeclaredMethod("readOptional", String::class.java)
+            readOpt.isAccessible = true
+            readOpt.invoke(null, "sparse-checkout") as GitCommand
+        }.recoverCatching {
+            val read = GitCommand::class.java.getDeclaredMethod("read", String::class.java)
+            read.isAccessible = true
+            read.invoke(null, "sparse-checkout") as GitCommand
+        }.getOrElse {
+            SPARSE_CHECKOUT
+        }
+    }
 }
 
 /**
@@ -41,10 +60,24 @@ class GitSparseCheckoutService {
 
     companion object {
         private const val MAX_CACHED_TREES = 16
-        private const val CLI_BATCH_SIZE = 150
+        private const val UNIX_CLI_ARG_BUDGET_BYTES = 128_000
+        private const val WINDOWS_CLI_ARG_BUDGET_BYTES = 20_000
+        private const val CONFIG_REGEXP =
+            "^(core\\.sparsecheckout(cone)?|extensions\\.partialclone|remote\\.[^.]+\\.(url|promisor))$"
 
         fun getInstance(): GitSparseCheckoutService = service()
     }
+
+    private val cliArgBudgetBytes: Int =
+        if (SystemInfo.isWindows) WINDOWS_CLI_ARG_BUDGET_BYTES else UNIX_CLI_ARG_BUDGET_BYTES
+
+    private data class RepoSparseConfig(
+        val sparseCheckout: Boolean,
+        val sparseCheckoutCone: Boolean,
+        val isPartialClone: Boolean,
+        val promisorRemoteUrl: String?,
+        val originUrl: String?,
+    )
 
     private val treeCache: MutableMap<String, DirectoryTree> = Collections.synchronizedMap(
         object : LinkedHashMap<String, DirectoryTree>(MAX_CACHED_TREES + 1, 0.75f, true) {
@@ -55,6 +88,7 @@ class GitSparseCheckoutService {
     )
 
     fun inspectRepository(project: Project, repoRoot: Path): SparseRepoSnapshot {
+        val startedNs = System.nanoTime()
         val treeSha = resolveHeadTreeSha(project, repoRoot)
         val branchName = resolveCurrentBranch(project, repoRoot)
 
@@ -69,9 +103,14 @@ class GitSparseCheckoutService {
             )
         }
 
-        val directoryTree = loadDirectoryTree(project, repoRoot, treeSha)
-        val sparseEnabled = readBoolConfig(project, repoRoot, "core.sparseCheckout") ?: false
-        if (!sparseEnabled) {
+        val config = readRepoSparseConfig(project, repoRoot)
+        val directoryTree = loadDirectoryTree(
+            project = project,
+            repoRoot = repoRoot,
+            treeSha = treeSha,
+            remoteUrl = if (config.isPartialClone) config.promisorRemoteUrl else null,
+        )
+        if (!config.sparseCheckout) {
             return SparseRepoSnapshot(
                 repoRoot = repoRoot,
                 branchName = branchName,
@@ -82,8 +121,7 @@ class GitSparseCheckoutService {
             )
         }
 
-        val coneEnabled = readBoolConfig(project, repoRoot, "core.sparseCheckoutCone") ?: true
-        if (!coneEnabled) {
+        if (!config.sparseCheckoutCone) {
             return SparseRepoSnapshot(
                 repoRoot = repoRoot,
                 branchName = branchName,
@@ -95,13 +133,17 @@ class GitSparseCheckoutService {
         }
 
         val activePaths = listSparseCheckoutDirectories(project, repoRoot)
+        val elapsedMs = (System.nanoTime() - startedNs) / 1_000_000L
+        if (elapsedMs >= 150) {
+            LOG.info("inspectRepository($repoRoot) completed in ${elapsedMs} ms (rules=${activePaths.size}, folders=${directoryTree.size})")
+        }
         return SparseRepoSnapshot(
             repoRoot = repoRoot,
             branchName = branchName,
             treeSha = treeSha,
             mode = SparseRepoMode.CONE,
             directoryTree = directoryTree,
-            activeConePaths = ConeSelectionEngine.normalize(activePaths),
+            activeConePaths = activePaths,
         )
     }
 
@@ -229,7 +271,7 @@ class GitSparseCheckoutService {
     ) {
         val normalized = DirectoryTree.normalizePath(directory)
         if (normalized.isEmpty()) return
-        val remoteUrl = resolveOriginUrl(project, repoRoot)
+        val remoteUrl = resolvePromisorRemoteUrl(project, repoRoot)
         runSparseAdd(project, repoRoot, setOf(normalized), remoteUrl, onProgressLine)
     }
 
@@ -240,9 +282,11 @@ class GitSparseCheckoutService {
         onProgressLine: (String) -> Unit = {},
     ): String {
         if (!diff.hasChanges) return ""
-        val remoteUrl = resolveOriginUrl(project, repoRoot)
-        return if (diff.isPurelyAdditive) {
-            runSparseAdd(project, repoRoot, diff.addedPaths, remoteUrl, onProgressLine)
+        val remoteUrl = resolvePromisorRemoteUrl(project, repoRoot)
+        return if (diff.isPurelyAdditive && diff.addedConeRoots.isNotEmpty()) {
+            // Pass canonical newly-added cone roots (e.g. "services" instead of 500 exploded siblings)
+            // so Git runs in a single fast command and keeps .git/info/sparse-checkout minimal.
+            runSparseAdd(project, repoRoot, diff.addedConeRoots, remoteUrl, onProgressLine)
         } else {
             runSparseSet(project, repoRoot, diff.targetConePaths, remoteUrl, onProgressLine)
         }
@@ -254,7 +298,7 @@ class GitSparseCheckoutService {
         selectedDirs: Set<String>,
         onProgressLine: (String) -> Unit = {},
     ): String {
-        val remoteUrl = resolveOriginUrl(project, repoRoot)
+        val remoteUrl = resolvePromisorRemoteUrl(project, repoRoot)
         runSparseInitCone(project, repoRoot, remoteUrl)
         return runSparseSet(project, repoRoot, selectedDirs, remoteUrl, onProgressLine)
     }
@@ -335,11 +379,13 @@ class GitSparseCheckoutService {
         remoteUrl: String?,
         onProgressLine: (String) -> Unit = {},
     ): String {
-        val sorted = dirs.map(DirectoryTree::normalizePath).filter { it.isNotEmpty() }.sorted()
+        val sorted = dirs.map(DirectoryTree::normalizePath).filter { it.isNotEmpty() }.distinct().sorted()
         if (sorted.isEmpty()) return ""
 
+        val startedNs = System.nanoTime()
+        val chunks = GitOutputParsers.chunkPathsByByteBudget(sorted, cliArgBudgetBytes)
         val stderrCombined = StringBuilder()
-        for (chunk in sorted.chunked(CLI_BATCH_SIZE)) {
+        for (chunk in chunks) {
             val handler = GitLineHandler(project, repoRoot.toFile(), GitSparseCommands.SPARSE_CHECKOUT)
             if (!remoteUrl.isNullOrBlank()) handler.setUrl(remoteUrl)
             handler.addParameters("add")
@@ -360,6 +406,8 @@ class GitSparseCheckoutService {
                 stderrCombined.append(result.errorOutputAsJoinedString)
             }
         }
+        val elapsedMs = (System.nanoTime() - startedNs) / 1_000_000L
+        LOG.info("git sparse-checkout add (${sorted.size} path(s), ${chunks.size} chunk(s), partialClone=${remoteUrl != null}) finished in ${elapsedMs} ms")
         return stderrCombined.toString()
     }
 
@@ -370,9 +418,14 @@ class GitSparseCheckoutService {
         remoteUrl: String?,
         onProgressLine: (String) -> Unit = {},
     ): String {
-        val sorted = dirs.map(DirectoryTree::normalizePath).filter { it.isNotEmpty() }.sorted()
-        val chunks = if (sorted.isEmpty()) listOf(emptyList()) else sorted.chunked(CLI_BATCH_SIZE)
+        val sorted = dirs.map(DirectoryTree::normalizePath).filter { it.isNotEmpty() }.distinct().sorted()
+        val chunks = if (sorted.isEmpty()) {
+            listOf(emptyList())
+        } else {
+            GitOutputParsers.chunkPathsByByteBudget(sorted, cliArgBudgetBytes)
+        }
 
+        val startedNs = System.nanoTime()
         val firstChunk = chunks.first()
         val handler = GitLineHandler(project, repoRoot.toFile(), GitSparseCommands.SPARSE_CHECKOUT)
         if (!remoteUrl.isNullOrBlank()) handler.setUrl(remoteUrl)
@@ -401,6 +454,8 @@ class GitSparseCheckoutService {
                 stderrCombined.append(extraStderr)
             }
         }
+        val elapsedMs = (System.nanoTime() - startedNs) / 1_000_000L
+        LOG.info("git sparse-checkout set (${sorted.size} path(s), ${chunks.size} chunk(s), partialClone=${remoteUrl != null}) finished in ${elapsedMs} ms")
         return stderrCombined.toString()
     }
 
@@ -441,8 +496,8 @@ class GitSparseCheckoutService {
         return tree
     }
 
-    private fun listSparseCheckoutDirectories(project: Project, repoRoot: Path): Set<String> {
-        val handler = GitLineHandler(project, repoRoot.toFile(), GitSparseCommands.SPARSE_CHECKOUT)
+    fun listSparseCheckoutDirectories(project: Project, repoRoot: Path): Set<String> {
+        val handler = GitLineHandler(project, repoRoot.toFile(), GitSparseCommands.SPARSE_CHECKOUT_READ)
         handler.setSilent(true)
         handler.addParameters("list")
         val result = Git.getInstance().runCommand(handler)
@@ -450,7 +505,7 @@ class GitSparseCheckoutService {
             LOG.warn("git sparse-checkout list failed: ${result.errorOutputAsJoinedString}")
             return emptySet()
         }
-        return GitOutputParsers.parseSparseCheckoutList(result.output)
+        return ConeSelectionEngine.normalize(GitOutputParsers.parseSparseCheckoutList(result.output))
     }
 
     private fun resolveHeadTreeSha(project: Project, repoRoot: Path): String? {
@@ -474,24 +529,48 @@ class GitSparseCheckoutService {
         return result.outputAsJoinedString.trim().ifEmpty { null }
     }
 
-    private fun resolveOriginUrl(project: Project, repoRoot: Path): String? {
-        val handler = GitLineHandler(project, repoRoot.toFile(), GitCommand.CONFIG)
-        handler.setSilent(true)
-        handler.addParameters("--get", "remote.origin.url")
-        val result = Git.getInstance().runCommand(handler)
-        if (!result.success()) return null
-        return result.outputAsJoinedString.trim().ifEmpty { null }
+    private fun resolvePromisorRemoteUrl(project: Project, repoRoot: Path): String? {
+        val config = readRepoSparseConfig(project, repoRoot)
+        return if (config.isPartialClone) config.promisorRemoteUrl else null
     }
 
-    private fun readBoolConfig(project: Project, repoRoot: Path, key: String): Boolean? {
+    private fun resolveOriginUrl(project: Project, repoRoot: Path): String? {
+        return readRepoSparseConfig(project, repoRoot).originUrl
+    }
+
+    private fun readRepoSparseConfig(project: Project, repoRoot: Path): RepoSparseConfig {
         val handler = GitLineHandler(project, repoRoot.toFile(), GitCommand.CONFIG)
         handler.setSilent(true)
-        handler.addParameters("--bool", "--get", key)
+        handler.addParameters("--get-regexp", CONFIG_REGEXP)
         val result = Git.getInstance().runCommand(handler)
-        if (!result.success()) return null
-        return when (result.outputAsJoinedString.trim().lowercase()) {
-            "true" -> true
-            "false" -> false
+        val map = if (result.output.isNotEmpty()) {
+            GitOutputParsers.parseConfigGetRegexp(result.output)
+        } else {
+            emptyMap()
+        }
+
+        val sparseCheckout = parseGitBool(map["core.sparsecheckout"]) ?: false
+        val sparseCheckoutCone = parseGitBool(map["core.sparsecheckoutcone"]) ?: true
+        val promisorRemote = map["extensions.partialclone"]?.takeIf { it.isNotBlank() }
+            ?: map.entries.firstOrNull { (k, v) ->
+                k.startsWith("remote.") && k.endsWith(".promisor") && parseGitBool(v) == true
+            }?.key?.removePrefix("remote.")?.removeSuffix(".promisor")
+        val originUrl = map["remote.origin.url"]?.takeIf { it.isNotBlank() }
+        val promisorUrl = promisorRemote?.let { map["remote.$it.url"]?.takeIf { u -> u.isNotBlank() } } ?: originUrl
+
+        return RepoSparseConfig(
+            sparseCheckout = sparseCheckout,
+            sparseCheckoutCone = sparseCheckoutCone,
+            isPartialClone = promisorRemote != null,
+            promisorRemoteUrl = promisorUrl,
+            originUrl = originUrl,
+        )
+    }
+
+    private fun parseGitBool(raw: String?): Boolean? {
+        return when (raw?.trim()?.lowercase()) {
+            "true", "yes", "on", "1" -> true
+            "false", "no", "off", "0" -> false
             else -> null
         }
     }

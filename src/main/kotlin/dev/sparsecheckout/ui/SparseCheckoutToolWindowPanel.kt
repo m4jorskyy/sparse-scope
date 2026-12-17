@@ -23,6 +23,7 @@ import git4idea.repo.GitRepository
 import java.awt.*
 import java.nio.file.Files
 import java.nio.file.Path
+import java.util.concurrent.atomic.AtomicLong
 import javax.swing.*
 
 /**
@@ -67,7 +68,10 @@ class SparseCheckoutToolWindowPanel(
 
     private var currentRepoRoot: Path? = null
     private var currentSnapshot: SparseRepoSnapshot? = null
+    private var currentCard: String = CARD_LOADING
     private var suppressRepoComboEvents = false
+    private var mutationInProgress = false
+    private val snapshotGeneration = AtomicLong(0L)
 
     init {
         com.intellij.openapi.util.Disposer.register(parentDisposable, this)
@@ -84,10 +88,10 @@ class SparseCheckoutToolWindowPanel(
         add(buildCardPanel(), BorderLayout.CENTER)
 
         projectService.addChangeListener(this) {
-            reloadRepositoriesAndState(keepPendingIfSameRepo = false)
+            reloadRepositoriesAndState(keepPendingIfSameRepo = true, showLoadingCard = false)
         }
 
-        reloadRepositoriesAndState(keepPendingIfSameRepo = false)
+        reloadRepositoriesAndState(keepPendingIfSameRepo = false, showLoadingCard = true)
     }
 
     private fun buildHeaderPanel(): JComponent {
@@ -114,7 +118,7 @@ class SparseCheckoutToolWindowPanel(
                 val selected = repoComboBox.selectedItem as? GitRepository
                 if (selected != null && selected.root.toNioPath() != currentRepoRoot) {
                     currentRepoRoot = selected.root.toNioPath()
-                    loadCurrentRepoSnapshot()
+                    loadCurrentRepoSnapshot(keepPending = false, showLoadingCard = true)
                 }
             }
         }
@@ -134,7 +138,7 @@ class SparseCheckoutToolWindowPanel(
         refreshButton.putClientProperty("JButton.buttonType", "borderless")
         refreshButton.margin = JBUI.insets(2)
         refreshButton.addActionListener {
-            reloadRepositoriesAndState(keepPendingIfSameRepo = false)
+            reloadRepositoriesAndState(keepPendingIfSameRepo = false, showLoadingCard = currentSnapshot == null)
         }
         infoRow.add(refreshButton, BorderLayout.EAST)
 
@@ -209,7 +213,7 @@ class SparseCheckoutToolWindowPanel(
 
         val retryBtn = JButton("Retry")
         retryBtn.alignmentX = Component.CENTER_ALIGNMENT
-        retryBtn.addActionListener { loadCurrentRepoSnapshot() }
+        retryBtn.addActionListener { loadCurrentRepoSnapshot(keepPending = false, showLoadingCard = true) }
         box.add(Box.createVerticalStrut(JBUI.scale(10)))
         box.add(retryBtn)
 
@@ -284,7 +288,22 @@ class SparseCheckoutToolWindowPanel(
         return wrapper
     }
 
-    private fun reloadRepositoriesAndState(keepPendingIfSameRepo: Boolean) {
+    private fun showCard(cardName: String) {
+        currentCard = cardName
+        cardLayout.show(cardPanel, cardName)
+    }
+
+    private fun cardForMode(mode: SparseRepoMode): String = when (mode) {
+        SparseRepoMode.EMPTY_REPO -> CARD_EMPTY_REPO
+        SparseRepoMode.DISABLED -> CARD_DISABLED
+        SparseRepoMode.NON_CONE -> CARD_NON_CONE
+        SparseRepoMode.CONE -> CARD_CONE
+    }
+
+    private fun reloadRepositoriesAndState(
+        keepPendingIfSameRepo: Boolean,
+        showLoadingCard: Boolean = false,
+    ) {
         val repos = projectService.getGitRepositories()
         suppressRepoComboEvents = true
         try {
@@ -296,7 +315,7 @@ class SparseCheckoutToolWindowPanel(
                 currentRepoRoot = null
                 currentSnapshot = null
                 branchInfoLabel.text = "No Git repository"
-                cardLayout.show(cardPanel, CARD_NO_REPO)
+                showCard(CARD_NO_REPO)
                 return
             }
 
@@ -307,64 +326,132 @@ class SparseCheckoutToolWindowPanel(
             suppressRepoComboEvents = false
         }
 
-        loadCurrentRepoSnapshot(keepPending = keepPendingIfSameRepo)
+        loadCurrentRepoSnapshot(keepPending = keepPendingIfSameRepo, showLoadingCard = showLoadingCard)
     }
 
-    private fun loadCurrentRepoSnapshot(keepPending: Boolean = false) {
+    private fun loadCurrentRepoSnapshot(
+        keepPending: Boolean = false,
+        showLoadingCard: Boolean = false,
+    ) {
         val repoRoot = currentRepoRoot ?: return
-        val previousPending = if (keepPending) treePanel.getPendingRoots() else null
+        val generation = snapshotGeneration.incrementAndGet()
+        val previousSnapshot = currentSnapshot
+        val previousPending = if (keepPending && previousSnapshot?.repoRoot == repoRoot) {
+            treePanel.getPendingRoots()
+        } else {
+            null
+        }
 
-        loadingIcon.resume()
-        cardLayout.show(cardPanel, CARD_LOADING)
+        val shouldShowLoading = showLoadingCard || previousSnapshot == null || previousSnapshot.repoRoot != repoRoot
+        if (shouldShowLoading) {
+            loadingIcon.resume()
+            showCard(CARD_LOADING)
+        }
 
         ApplicationManager.getApplication().executeOnPooledThread {
             try {
                 val snapshot = gitService.inspectRepository(project, repoRoot)
                 ApplicationManager.getApplication().invokeLater {
-                    if (project.isDisposed || currentRepoRoot != repoRoot) return@invokeLater
+                    if (project.isDisposed || currentRepoRoot != repoRoot || snapshotGeneration.get() != generation) {
+                        return@invokeLater
+                    }
                     loadingIcon.suspend()
                     applySnapshot(snapshot, previousPending)
                 }
             } catch (e: Exception) {
                 ApplicationManager.getApplication().invokeLater {
-                    if (project.isDisposed || currentRepoRoot != repoRoot) return@invokeLater
+                    if (project.isDisposed || currentRepoRoot != repoRoot || snapshotGeneration.get() != generation) {
+                        return@invokeLater
+                    }
                     loadingIcon.suspend()
                     errorLabel.text = "<html><div style='width:260px;text-align:center;'>${e.message ?: "Failed to read repository state"}</div></html>"
-                    cardLayout.show(cardPanel, CARD_ERROR)
+                    showCard(CARD_ERROR)
                 }
             }
         }
     }
 
+    private fun isSameSnapshotState(a: SparseRepoSnapshot?, b: SparseRepoSnapshot): Boolean {
+        if (a == null) return false
+        return a.repoRoot == b.repoRoot &&
+            a.branchName == b.branchName &&
+            a.treeSha == b.treeSha &&
+            a.mode == b.mode &&
+            a.activeConePaths == b.activeConePaths
+    }
+
     private fun applySnapshot(snapshot: SparseRepoSnapshot, previousPending: Set<String>?) {
+        val previous = currentSnapshot
+        val unchanged = isSameSnapshotState(previous, snapshot) && currentCard == cardForMode(snapshot.mode)
+        if (unchanged && (previousPending != null || !treePanel.getCurrentDiff().hasChanges)) {
+            return
+        }
+
         currentSnapshot = snapshot
         val branchPart = snapshot.branchName?.let { "Branch: $it" } ?: "Detached HEAD"
 
         when (snapshot.mode) {
             SparseRepoMode.EMPTY_REPO -> {
                 branchInfoLabel.text = branchPart
-                cardLayout.show(cardPanel, CARD_EMPTY_REPO)
+                showCard(CARD_EMPTY_REPO)
             }
             SparseRepoMode.DISABLED -> {
                 branchInfoLabel.text = "$branchPart • Full checkout"
-                cardLayout.show(cardPanel, CARD_DISABLED)
+                showCard(CARD_DISABLED)
             }
             SparseRepoMode.NON_CONE -> {
                 branchInfoLabel.text = "$branchPart • Non-cone mode"
-                cardLayout.show(cardPanel, CARD_NON_CONE)
+                showCard(CARD_NON_CONE)
             }
             SparseRepoMode.CONE -> {
-                val count = snapshot.activeConePaths.size
-                val label = if (count == 0) "Root files only" else "$count cone ${if (count == 1) "rule" else "rules"}"
-                branchInfoLabel.text = "$branchPart • $label"
+                updateConeHeader(branchPart, snapshot.activeConePaths.size)
+                val nextPending = if (previousPending != null && previous?.activeConePaths == snapshot.activeConePaths) {
+                    previousPending
+                } else {
+                    snapshot.activeConePaths
+                }
                 treePanel.setData(
                     tree = snapshot.directoryTree,
                     activeRoots = snapshot.activeConePaths,
-                    pendingRoots = previousPending ?: snapshot.activeConePaths,
+                    pendingRoots = nextPending,
                     clearSearch = false,
                 )
-                cardLayout.show(cardPanel, CARD_CONE)
+                showCard(CARD_CONE)
             }
+        }
+    }
+
+    private fun applyUpdatedActivePaths(repoRoot: Path, updatedActivePaths: Set<String>) {
+        val normalized = ConeSelectionEngine.normalize(updatedActivePaths)
+        ApplicationManager.getApplication().invokeLater {
+            if (project.isDisposed || currentRepoRoot != repoRoot) return@invokeLater
+            val existing = currentSnapshot ?: return@invokeLater
+            if (existing.repoRoot != repoRoot || existing.mode != SparseRepoMode.CONE) return@invokeLater
+            val updated = existing.copy(activeConePaths = normalized)
+            currentSnapshot = updated
+            val branchPart = updated.branchName?.let { "Branch: $it" } ?: "Detached HEAD"
+            updateConeHeader(branchPart, normalized.size)
+            treePanel.setData(
+                tree = updated.directoryTree,
+                activeRoots = normalized,
+                pendingRoots = normalized,
+                clearSearch = false,
+            )
+            showCard(CARD_CONE)
+        }
+    }
+
+    private fun updateConeHeader(branchPart: String, ruleCount: Int) {
+        val label = if (ruleCount == 0) "Root files only" else "$ruleCount cone ${if (ruleCount == 1) "rule" else "rules"}"
+        branchInfoLabel.text = "$branchPart • $label"
+    }
+
+    private fun setMutationInProgress(inProgress: Boolean) {
+        ApplicationManager.getApplication().invokeLater {
+            if (project.isDisposed) return@invokeLater
+            mutationInProgress = inProgress
+            applyButton.isEnabled = !inProgress
+            resetButton.isEnabled = !inProgress
         }
     }
 
@@ -374,9 +461,18 @@ class SparseCheckoutToolWindowPanel(
             return
         }
         val parts = ArrayList<String>()
-        if (diff.addedPaths.isNotEmpty()) parts.add("+${diff.addedPaths.size} add")
+        if (diff.addedPaths.isNotEmpty()) {
+            if (diff.isPurelyAdditive && diff.addedConeRoots.isNotEmpty() && diff.addedConeRoots.size < diff.addedPaths.size) {
+                val roots = diff.addedConeRoots.size
+                parts.add("+$roots ${if (roots == 1) "folder" else "folders"} (${diff.addedPaths.size} subdirs)")
+            } else {
+                parts.add("+${diff.addedPaths.size} add")
+            }
+        }
         if (diff.removedPaths.isNotEmpty()) parts.add("-${diff.removedPaths.size} remove")
         diffSummaryLabel.text = "Pending: ${parts.joinToString(", ")}"
+        applyButton.isEnabled = !mutationInProgress
+        resetButton.isEnabled = !mutationInProgress
         applyBar.isVisible = true
     }
 
@@ -393,7 +489,13 @@ class SparseCheckoutToolWindowPanel(
                     gitService.addSingleDirectory(project, repoRoot, directory) { line ->
                         indicator.text2 = line
                     }
-                    projectService.refreshAfterSparseCheckout(repoRoot)
+                    val updatedActive = gitService.listSparseCheckoutDirectories(project, repoRoot)
+                    applyUpdatedActivePaths(repoRoot, updatedActive)
+                    projectService.refreshAfterSparseCheckout(
+                        repoRoot = repoRoot,
+                        addedPaths = listOf(directory),
+                        notifyListeners = false,
+                    )
                     projectService.notifyInfo(
                         "Sparse Checkout Updated",
                         "Added '$directory' to sparse-checkout set.",
@@ -410,19 +512,43 @@ class SparseCheckoutToolWindowPanel(
 
     private fun handleApplyBatchChanges() {
         val repoRoot = currentRepoRoot ?: return
+        if (mutationInProgress) return
         val diff = treePanel.getCurrentDiff()
         if (!diff.hasChanges) return
+
+        setMutationInProgress(true)
+        val effectiveAdded = if (diff.isPurelyAdditive && diff.addedConeRoots.isNotEmpty()) {
+            diff.addedConeRoots
+        } else {
+            diff.addedPaths
+        }
+        val progressMessage = if (diff.isPurelyAdditive && diff.addedConeRoots.isNotEmpty()) {
+            val count = diff.addedConeRoots.size
+            "Running git sparse-checkout add ($count ${if (count == 1) "folder" else "folders"})..."
+        } else {
+            val count = diff.targetConePaths.size
+            "Running git sparse-checkout set ($count ${if (count == 1) "folder" else "folders"})..."
+        }
 
         runWithDirtyCheck(
             repoRoot = repoRoot,
             removedDirs = diff.removedPaths,
             taskTitle = "Updating Sparse Checkout",
+            onCancelOrFinish = { setMutationInProgress(false) },
         ) { indicator ->
+            indicator.text = progressMessage
             val stderr = gitService.applySelection(project, repoRoot, diff) { line ->
                 indicator.text2 = line
             }
-            projectService.refreshAfterSparseCheckout(repoRoot)
-            notifyPostApplyResult(repoRoot, diff.addedPaths, diff.removedPaths, stderr)
+            val updatedActive = gitService.listSparseCheckoutDirectories(project, repoRoot)
+            applyUpdatedActivePaths(repoRoot, updatedActive)
+            projectService.refreshAfterSparseCheckout(
+                repoRoot = repoRoot,
+                addedPaths = effectiveAdded,
+                removedPaths = diff.removedPaths,
+                notifyListeners = false,
+            )
+            notifyPostApplyResult(repoRoot, effectiveAdded, diff.removedPaths, stderr)
         }
     }
 
@@ -505,10 +631,11 @@ class SparseCheckoutToolWindowPanel(
         repoRoot: Path,
         removedDirs: Set<String>,
         taskTitle: String,
+        onCancelOrFinish: () -> Unit = {},
         action: (ProgressIndicator) -> Unit,
     ) {
         if (removedDirs.isEmpty()) {
-            executeBackgroundSparseTask(taskTitle, action)
+            executeBackgroundSparseTask(taskTitle, onCancelOrFinish, action)
             return
         }
 
@@ -518,26 +645,36 @@ class SparseCheckoutToolWindowPanel(
                 val dirtyCheck = try {
                     gitService.checkDirtyBeforeRemoval(project, repoRoot, removedDirs)
                 } catch (e: Exception) {
+                    onCancelOrFinish()
                     projectService.notifyError("Status Check Failed", e.message ?: "Could not inspect git status.")
                     return
                 }
 
                 if (dirtyCheck.hasTrackedChanges || dirtyCheck.hasUntrackedFiles) {
                     ApplicationManager.getApplication().invokeLater {
-                        if (project.isDisposed) return@invokeLater
+                        if (project.isDisposed) {
+                            onCancelOrFinish()
+                            return@invokeLater
+                        }
                         val confirm = DirtyRemovalConfirmDialog(project, removedDirs, dirtyCheck)
                         if (confirm.showAndGet()) {
-                            executeBackgroundSparseTask(taskTitle, action)
+                            executeBackgroundSparseTask(taskTitle, onCancelOrFinish, action)
+                        } else {
+                            onCancelOrFinish()
                         }
                     }
                 } else {
-                    executeBackgroundSparseTask(taskTitle, action)
+                    executeBackgroundSparseTask(taskTitle, onCancelOrFinish, action)
                 }
             }
         }.queue()
     }
 
-    private fun executeBackgroundSparseTask(title: String, action: (ProgressIndicator) -> Unit) {
+    private fun executeBackgroundSparseTask(
+        title: String,
+        onFinish: () -> Unit = {},
+        action: (ProgressIndicator) -> Unit,
+    ) {
         object : Task.Backgroundable(project, title, true) {
             override fun run(indicator: ProgressIndicator) {
                 indicator.isIndeterminate = true
@@ -545,6 +682,8 @@ class SparseCheckoutToolWindowPanel(
                     action(indicator)
                 } catch (e: Exception) {
                     projectService.notifyError("Sparse Checkout Failed", e.message ?: "Operation failed.")
+                } finally {
+                    onFinish()
                 }
             }
         }.queue()

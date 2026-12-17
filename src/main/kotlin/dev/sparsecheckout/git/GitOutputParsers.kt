@@ -99,4 +99,51 @@ object GitOutputParsers {
         val segment = if (lastSeparator >= 0) trimmed.substring(lastSeparator + 1) else trimmed
         return segment.removeSuffix(".git").trim()
     }
+
+    /**
+     * Parses output of `git config --get-regexp <pattern>` (`<key> <value>` per line).
+     * Keys are lowercased; later entries override earlier ones (matching Git precedence).
+     */
+    fun parseConfigGetRegexp(lines: List<String>): Map<String, String> {
+        val result = LinkedHashMap<String, String>()
+        for (rawLine in lines) {
+            if (rawLine.isBlank()) continue
+            val sep = rawLine.indexOfFirst { it == ' ' || it == '\t' }
+            if (sep <= 0) continue
+            val key = rawLine.substring(0, sep).trim().lowercase()
+            val value = rawLine.substring(sep + 1).trim()
+            if (key.isNotEmpty()) {
+                result[key] = value
+            }
+        }
+        return result
+    }
+
+    /**
+     * Splits CLI path arguments into minimal chunks that fit safely within the OS command-line
+     * byte budget so large selections run in as few `git` subprocess invocations as possible.
+     */
+    fun chunkPathsByByteBudget(paths: List<String>, maxBytes: Int): List<List<String>> {
+        if (paths.isEmpty()) return emptyList()
+        val effectiveBudget = maxOf(maxBytes, 1024)
+        val chunks = ArrayList<List<String>>()
+        var current = ArrayList<String>()
+        var currentBytes = 0
+
+        for (path in paths) {
+            // Account for UTF-8 bytes + null/space separator & quoting overhead.
+            val argBytes = path.toByteArray(StandardCharsets.UTF_8).size + 4
+            if (current.isNotEmpty() && currentBytes + argBytes > effectiveBudget) {
+                chunks.add(current)
+                current = ArrayList()
+                currentBytes = 0
+            }
+            current.add(path)
+            currentBytes += argBytes
+        }
+        if (current.isNotEmpty()) {
+            chunks.add(current)
+        }
+        return chunks
+    }
 }

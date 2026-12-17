@@ -13,9 +13,11 @@ import com.intellij.openapi.vfs.VirtualFileManager
 import com.intellij.openapi.vfs.newvfs.BulkFileListener
 import com.intellij.openapi.vfs.newvfs.events.VFileEvent
 import com.intellij.util.Alarm
+import dev.sparsecheckout.model.ConeSelectionEngine
 import git4idea.repo.GitRepository
 import git4idea.repo.GitRepositoryChangeListener
 import git4idea.repo.GitRepositoryManager
+import java.nio.file.Files
 import java.nio.file.Path
 import java.util.concurrent.CopyOnWriteArrayList
 
@@ -30,6 +32,7 @@ class SparseCheckoutProjectService(private val project: Project) : Disposable {
     companion object {
         const val NOTIFICATION_GROUP_ID = "Git Sparse Checkout"
         private const val REFRESH_DEBOUNCE_MS = 250
+        private const val MAX_TARGETED_VFS_PATHS = 32
 
         fun getInstance(project: Project): SparseCheckoutProjectService = project.service()
     }
@@ -77,14 +80,73 @@ class SparseCheckoutProjectService(private val project: Project) : Disposable {
             .sortedBy { it.root.path }
     }
 
-    fun refreshAfterSparseCheckout(repoRoot: Path) {
-        val vf: VirtualFile? = VirtualFileManager.getInstance().refreshAndFindFileByNioPath(repoRoot)
-        if (vf != null) {
-            VfsUtil.markDirtyAndRefresh(true, true, true, vf)
+    fun refreshAfterSparseCheckout(
+        repoRoot: Path,
+        addedPaths: Collection<String> = emptyList(),
+        removedPaths: Collection<String> = emptyList(),
+        notifyListeners: Boolean = true,
+    ) {
+        refreshAffectedVfs(repoRoot, addedPaths, removedPaths)
+
+        // Update Git4Idea repository state asynchronously so we never block the user's progress task.
+        ApplicationManager.getApplication().executeOnPooledThread {
+            if (project.isDisposed) return@executeOnPooledThread
+            val repo = getGitRepositories().firstOrNull { it.root.toNioPath() == repoRoot }
+            repo?.update()
         }
-        val repo = getGitRepositories().firstOrNull { it.root.toNioPath() == repoRoot }
-        repo?.update()
-        scheduleNotifyListeners()
+
+        if (notifyListeners) {
+            scheduleNotifyListeners()
+        }
+    }
+
+    private fun refreshAffectedVfs(
+        repoRoot: Path,
+        addedPaths: Collection<String>,
+        removedPaths: Collection<String>,
+    ) {
+        val vfm = VirtualFileManager.getInstance()
+        val added = ConeSelectionEngine.normalize(addedPaths.toSet())
+        val removed = ConeSelectionEngine.normalize(removedPaths.toSet())
+
+        if ((added.isEmpty() && removed.isEmpty()) || (added.size + removed.size > MAX_TARGETED_VFS_PATHS)) {
+            val vf: VirtualFile? = vfm.refreshAndFindFileByNioPath(repoRoot)
+            if (vf != null) {
+                VfsUtil.markDirtyAndRefresh(true, true, true, vf)
+            }
+            return
+        }
+
+        val recursiveTargets = LinkedHashSet<VirtualFile>()
+        val shallowTargets = LinkedHashSet<VirtualFile>()
+        vfm.findFileByNioPath(repoRoot)?.let { shallowTargets.add(it) }
+
+        for (rel in added) {
+            val abs = repoRoot.resolve(rel)
+            val targetVf = vfm.refreshAndFindFileByNioPath(abs)
+            if (targetVf != null) {
+                recursiveTargets.add(targetVf)
+            }
+            abs.parent?.let { vfm.findFileByNioPath(it) }?.let { shallowTargets.add(it) }
+        }
+
+        for (rel in removed) {
+            val abs = repoRoot.resolve(rel)
+            vfm.findFileByNioPath(abs)?.let { recursiveTargets.add(it) }
+            var parent = abs.parent
+            while (parent != null && parent.startsWith(repoRoot) && parent != repoRoot) {
+                vfm.findFileByNioPath(parent)?.let { shallowTargets.add(it) }
+                if (Files.exists(parent)) break
+                parent = parent.parent
+            }
+        }
+
+        if (shallowTargets.isNotEmpty()) {
+            VfsUtil.markDirtyAndRefresh(true, false, true, *shallowTargets.toTypedArray())
+        }
+        if (recursiveTargets.isNotEmpty()) {
+            VfsUtil.markDirtyAndRefresh(true, true, true, *recursiveTargets.toTypedArray())
+        }
     }
 
     fun notifyInfo(title: String, content: String) {

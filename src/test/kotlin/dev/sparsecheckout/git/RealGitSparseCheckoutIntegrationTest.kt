@@ -100,6 +100,24 @@ class RealGitSparseCheckoutIntegrationTest {
         assertTrue(Files.exists(cloneDir.resolve("services/billing/Billing.kt")))
         assertTrue(Files.exists(cloneDir.resolve("libs/shared utils/Util.kt")))
         assertFalse(Files.exists(cloneDir.resolve("services/orders/Orders.kt")))
+
+        // Promote partial parent `services` (which currently has auth + billing) back to full `services`
+        // using diff.addedConeRoots (single root arg, not exploded siblings) and verify existing files stay intact.
+        writeFile(cloneDir.resolve("services/auth/local-keep.txt"), "keep-me")
+        val partialBaseline = ConeSelectionState.fromRoots(
+            GitOutputParsers.parseSparseCheckoutList(git(cloneDir, "sparse-checkout", "list").lines())
+        )
+        val promotedTarget = ConeSelectionEngine.select("services", partialBaseline)
+        val promoteDiff = ConeSelectionEngine.computeDiff(partialBaseline, promotedTarget, tree)
+
+        assertTrue(promoteDiff.isPurelyAdditive)
+        assertEquals(setOf("services"), promoteDiff.addedConeRoots)
+        git(cloneDir, "sparse-checkout", "add", "--", *promoteDiff.addedConeRoots.toTypedArray())
+
+        assertTrue(Files.exists(cloneDir.resolve("services/orders/Orders.kt")))
+        assertTrue(Files.exists(cloneDir.resolve("services/auth/local-keep.txt")))
+        val finalActive = GitOutputParsers.parseSparseCheckoutList(git(cloneDir, "sparse-checkout", "list").lines())
+        assertEquals(setOf("services", "libs/shared utils"), finalActive)
     }
 
     private fun writeFile(path: Path, content: String) {

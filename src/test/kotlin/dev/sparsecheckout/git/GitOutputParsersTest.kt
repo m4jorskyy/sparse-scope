@@ -74,4 +74,36 @@ class GitOutputParsersTest {
         assertEquals("monorepo", GitOutputParsers.deriveDirectoryNameFromUrl("git@github.com:org/monorepo.git"))
         assertEquals("repo", GitOutputParsers.deriveDirectoryNameFromUrl("/tmp/repos/repo/"))
     }
+
+    @Test
+    fun `parseConfigGetRegexp handles spaces in values and preserves last override`() {
+        val parsed = GitOutputParsers.parseConfigGetRegexp(
+            listOf(
+                "core.sparseCheckout true",
+                "core.sparseCheckoutCone true",
+                "remote.origin.url https://example.com/my repo.git",
+                "remote.origin.promisor true",
+                "core.sparsecheckoutcone false",
+                "core.sparsecheckoutcone true",
+            )
+        )
+        assertEquals("true", parsed["core.sparsecheckout"])
+        assertEquals("true", parsed["core.sparsecheckoutcone"])
+        assertEquals("https://example.com/my repo.git", parsed["remote.origin.url"])
+        assertEquals("true", parsed["remote.origin.promisor"])
+    }
+
+    @Test
+    fun `chunkPathsByByteBudget packs large lists into minimal safe chunks`() {
+        val paths = (0 until 500).map { "services/domain/service_%03d".format(it) }
+        // 128 KB easily holds all 500 paths in a single invocation
+        val singleChunk = GitOutputParsers.chunkPathsByByteBudget(paths, 128_000)
+        assertEquals(1, singleChunk.size)
+        assertEquals(paths, singleChunk.first())
+
+        // Tight budget splits deterministically without losing any element
+        val multiChunks = GitOutputParsers.chunkPathsByByteBudget(paths, 2_048)
+        assertTrue(multiChunks.size > 1)
+        assertEquals(paths, multiChunks.flatten())
+    }
 }
