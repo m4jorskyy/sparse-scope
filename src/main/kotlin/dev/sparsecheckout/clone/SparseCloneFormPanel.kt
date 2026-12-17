@@ -3,6 +3,7 @@ package dev.sparsecheckout.clone
 import com.intellij.dvcs.ui.CloneDvcsValidationUtils
 import com.intellij.ide.impl.ProjectUtil
 import com.intellij.openapi.application.ApplicationManager
+import com.intellij.openapi.application.ModalityState
 import com.intellij.openapi.fileChooser.FileChooserDescriptorFactory
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.ui.ComboBox
@@ -216,26 +217,33 @@ class SparseCloneFormPanel(
         branchStatusLabel.text = "Loading remote branches..."
 
         val workDir = if (Files.isDirectory(defaultBaseDir)) defaultBaseDir else Path.of(System.getProperty("user.home"))
+        val modality = ModalityState.stateForComponent(this)
         ApplicationManager.getApplication().executeOnPooledThread {
             try {
                 val branches = GitSparseCheckoutService.getInstance().listRemoteBranches(project, url, workDir)
-                ApplicationManager.getApplication().invokeLater {
-                    loadBranchesButton.isEnabled = true
-                    val current = branchComboBox.editor?.item?.toString().orEmpty()
-                    branchComboModel.removeAllElements()
-                    branches.forEach { branchComboModel.addElement(it) }
-                    if (current.isNotBlank()) {
-                        branchComboBox.editor.item = current
-                    } else if (branches.isNotEmpty()) {
-                        branchComboBox.selectedIndex = -1
-                    }
-                    branchStatusLabel.text = "Loaded ${branches.size} remote ${if (branches.size == 1) "branch" else "branches"}."
-                }
+                ApplicationManager.getApplication().invokeLater(
+                    {
+                        loadBranchesButton.isEnabled = true
+                        val current = branchComboBox.editor?.item?.toString().orEmpty()
+                        branchComboModel.removeAllElements()
+                        branches.forEach { branchComboModel.addElement(it) }
+                        if (current.isNotBlank()) {
+                            branchComboBox.editor.item = current
+                        } else if (branches.isNotEmpty()) {
+                            branchComboBox.selectedIndex = -1
+                        }
+                        branchStatusLabel.text = "Loaded ${branches.size} remote ${if (branches.size == 1) "branch" else "branches"}."
+                    },
+                    modality,
+                )
             } catch (e: Exception) {
-                ApplicationManager.getApplication().invokeLater {
-                    loadBranchesButton.isEnabled = true
-                    branchStatusLabel.text = e.message?.lines()?.firstOrNull() ?: "Failed to load remote branches."
-                }
+                ApplicationManager.getApplication().invokeLater(
+                    {
+                        loadBranchesButton.isEnabled = true
+                        branchStatusLabel.text = e.message?.lines()?.firstOrNull() ?: "Failed to load remote branches."
+                    },
+                    modality,
+                )
             }
         }
     }

@@ -3,6 +3,7 @@ package dev.sparsecheckout.ui
 import com.intellij.icons.AllIcons
 import com.intellij.openapi.Disposable
 import com.intellij.openapi.application.ApplicationManager
+import com.intellij.openapi.application.ModalityState
 import com.intellij.openapi.util.SystemInfo
 import com.intellij.ui.DocumentAdapter
 import com.intellij.ui.JBColor
@@ -51,6 +52,7 @@ class SparseDirectoryTreePanel(
     companion object {
         private const val SEARCH_DEBOUNCE_MS = 120
         private const val AUTO_EXPAND_LIMIT = 250
+        private const val SYNC_REBUILD_THRESHOLD = 5_000
         private const val CHECKBOX_HIT_WIDTH = 26
         private const val QUICK_ADD_HIT_WIDTH = 30
 
@@ -67,6 +69,8 @@ class SparseDirectoryTreePanel(
 
     private val searchAlarm = Alarm(Alarm.ThreadToUse.POOLED_THREAD, this)
     private val rebuildGeneration = AtomicLong(0L)
+    @Volatile
+    private var disposed = false
 
     private val searchField = SearchTextField(false)
     private val statusLabel = JBLabel()
@@ -373,6 +377,7 @@ class SparseDirectoryTreePanel(
     }
 
     private fun scheduleRebuild(immediate: Boolean, preserveExpansion: Boolean) {
+        if (disposed) return
         val generation = rebuildGeneration.incrementAndGet()
         val snapshotTree = directoryTree
         val snapshotActive = activeSelection
@@ -382,10 +387,29 @@ class SparseDirectoryTreePanel(
         val snapshotCompact = compactMiddlePaths
 
         searchAlarm.cancelAllRequests()
+
+        // Fast-path synchronous render on EDT for small/medium trees so modal dialogs open already populated.
+        if (immediate && SwingUtilities.isEventDispatchThread() && snapshotTree.size <= SYNC_REBUILD_THRESHOLD) {
+            val result = CompactTreeBuilder.build(
+                tree = snapshotTree,
+                activeSelection = snapshotActive,
+                pendingSelection = snapshotPending,
+                statusFilter = snapshotFilter,
+                searchQuery = snapshotQuery,
+                compactMiddlePaths = snapshotCompact,
+            )
+            applyTreeResult(result, snapshotQuery, preserveExpansion)
+            return
+        }
+
+        if (immediate && snapshotTree.size > SYNC_REBUILD_THRESHOLD && rootTreeNode.childCount == 0) {
+            tree.emptyText.text = "Loading ${snapshotTree.size} folders..."
+        }
+
         val delay = if (immediate) 0 else SEARCH_DEBOUNCE_MS
         searchAlarm.addRequest(
             {
-                if (rebuildGeneration.get() != generation) return@addRequest
+                if (disposed || rebuildGeneration.get() != generation) return@addRequest
                 val result = CompactTreeBuilder.build(
                     tree = snapshotTree,
                     activeSelection = snapshotActive,
@@ -394,10 +418,14 @@ class SparseDirectoryTreePanel(
                     searchQuery = snapshotQuery,
                     compactMiddlePaths = snapshotCompact,
                 )
-                ApplicationManager.getApplication().invokeLater {
-                    if (rebuildGeneration.get() != generation) return@invokeLater
-                    applyTreeResult(result, snapshotQuery, preserveExpansion)
-                }
+                // Use ModalityState.any() so updates execute inside modal DialogWrappers (e.g. Clone Step 2).
+                ApplicationManager.getApplication().invokeLater(
+                    {
+                        if (disposed || rebuildGeneration.get() != generation) return@invokeLater
+                        applyTreeResult(result, snapshotQuery, preserveExpansion)
+                    },
+                    ModalityState.any(),
+                )
             },
             delay,
         )
@@ -528,6 +556,7 @@ class SparseDirectoryTreePanel(
     }
 
     override fun dispose() {
+        disposed = true
         searchAlarm.cancelAllRequests()
     }
 

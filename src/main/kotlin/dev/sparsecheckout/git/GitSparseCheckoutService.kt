@@ -144,10 +144,12 @@ class GitSparseCheckoutService {
 
         val treeSha = resolveHeadTreeSha(project, targetDir)
         val directoryTree = if (treeSha != null) {
-            loadDirectoryTree(project, targetDir, treeSha)
+            loadDirectoryTree(project, targetDir, treeSha, remoteUrl = options.repositoryUrl)
         } else {
+            LOG.warn("Could not resolve HEAD^{tree} after cloning metadata into $targetDir")
             DirectoryTree.EMPTY
         }
+        LOG.info("Sparse metadata clone ready for $targetDir: treeSha=$treeSha, folders=${directoryTree.size}")
 
         return CloneMetadataResult(
             targetDirectory = targetDir,
@@ -370,20 +372,39 @@ class GitSparseCheckoutService {
         return result.errorOutputAsJoinedString
     }
 
-    private fun loadDirectoryTree(project: Project, repoRoot: Path, treeSha: String): DirectoryTree {
+    private fun loadDirectoryTree(
+        project: Project,
+        repoRoot: Path,
+        treeSha: String,
+        remoteUrl: String? = null,
+    ): DirectoryTree {
         treeCache[treeSha]?.let { return it }
 
-        val handler = createBinaryHandler(project, repoRoot, GitCommand.LS_TREE)
-        handler.setSilent(true)
-        handler.addParameters("-r", "-d", "-z", "--name-only", treeSha)
-
-        val rawBytes = try {
-            handler.run()
-        } catch (e: Exception) {
-            throw SparseCheckoutException("Failed to list repository directories via git ls-tree: ${e.message}", cause = e)
+        val paths = try {
+            val handler = createBinaryHandler(project, repoRoot, GitCommand.LS_TREE)
+            handler.setSilent(true)
+            handler.addParameters("-r", "-d", "-z", "--name-only", treeSha)
+            GitOutputParsers.parseLsTreeNullSeparated(handler.run())
+        } catch (binaryError: Exception) {
+            // Fallback through GitLineHandler with remoteUrl so treeless (--filter=tree:0) private repos can authenticate.
+            LOG.warn("GitBinaryHandler ls-tree failed (${binaryError.message}); retrying with GitLineHandler.")
+            val lineHandler = GitLineHandler(project, repoRoot.toFile(), GitCommand.LS_TREE)
+            lineHandler.setSilent(true)
+            lineHandler.addConfigParameters("core.quotepath=false")
+            val url = remoteUrl ?: resolveOriginUrl(project, repoRoot)
+            if (!url.isNullOrBlank()) lineHandler.setUrl(url)
+            lineHandler.addParameters("-r", "-d", "--name-only", treeSha)
+            val result = Git.getInstance().runCommand(lineHandler)
+            if (!result.success()) {
+                throw SparseCheckoutException(
+                    message = "Failed to list repository directories via git ls-tree: ${result.errorOutputAsJoinedString.ifBlank { binaryError.message ?: "unknown error" }}",
+                    stderr = result.errorOutputAsJoinedString,
+                    cause = binaryError,
+                )
+            }
+            result.output.map(DirectoryTree::normalizePath).filter { it.isNotEmpty() }
         }
 
-        val paths = GitOutputParsers.parseLsTreeNullSeparated(rawBytes)
         val tree = DirectoryTree.fromPaths(paths)
         treeCache[treeSha] = tree
         return tree
@@ -402,12 +423,15 @@ class GitSparseCheckoutService {
     }
 
     private fun resolveHeadTreeSha(project: Project, repoRoot: Path): String? {
-        val handler = GitLineHandler(project, repoRoot.toFile(), GitCommand.REV_PARSE)
-        handler.setSilent(true)
-        handler.addParameters("--verify", "-q", "HEAD^{tree}")
-        val result = Git.getInstance().runCommand(handler)
-        if (!result.success()) return null
-        return result.outputAsJoinedString.trim().ifEmpty { null }
+        for (ref in listOf("HEAD^{tree}", "origin/HEAD^{tree}")) {
+            val handler = GitLineHandler(project, repoRoot.toFile(), GitCommand.REV_PARSE)
+            handler.setSilent(true)
+            handler.addParameters("--verify", "-q", ref)
+            val result = Git.getInstance().runCommand(handler)
+            val sha = if (result.success()) result.outputAsJoinedString.trim() else ""
+            if (sha.isNotEmpty()) return sha
+        }
+        return null
     }
 
     private fun resolveCurrentBranch(project: Project, repoRoot: Path): String? {
