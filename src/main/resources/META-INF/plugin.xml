@@ -16,7 +16,11 @@
 
         <openapi.vcs.ui.cloneDialog.VcsCloneDialogExtension
                 id="dev.sparsecheckout.clone.SparseCloneDialogExtension"
-                implementation="dev.sparsecheckout.clone.SparseCloneDialogExtension"/>
+                implementation="dev.sparsecheckout.clone.SparseCloneDialogExtension"
+                order="after com.intellij.util.ui.cloneDialog.RepositoryUrlCloneDialogExtension"/>
+
+        <checkoutProvider
+                implementation="dev.sparsecheckout.clone.SparseGitCheckoutProvider"/>
 
         <notificationGroup
                 id="Git Sparse Checkout"
@@ -28,9 +32,13 @@
         <action
                 id="dev.sparsecheckout.clone.CloneSparseRepositoryAction"
                 class="dev.sparsecheckout.clone.CloneSparseRepositoryAction"
-                text="Clone with SparseScope (Sparse Checkout)..."
+                text="Clone with SparseScope..."
                 description="Clone a Git repository using sparse-checkout (--cone mode) and select initial folders"
                 icon="/icons/sparseCheckout.svg">
+            <override-text place="ProjectWidgetPopup" text="Clone with SparseScope..."/>
+            <add-to-group group-id="ProjectWidget.Actions" anchor="last"/>
+            <add-to-group group-id="NewProjectOrModuleGroup" anchor="after" relative-to-action="ProjectFromVersionControl"/>
+            <add-to-group group-id="WelcomeScreen.QuickStart" anchor="after" relative-to-action="Vcs.VcsClone"/>
             <add-to-group group-id="Git.MainMenu" anchor="after" relative-to-action="Git.Clone"/>
         </action>
     </actions>

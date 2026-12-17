@@ -33,6 +33,7 @@ import javax.swing.event.DocumentEvent
  */
 class SparseCloneFormPanel(
     private val project: Project,
+    initialUrl: String? = null,
     private val onStateChanged: () -> Unit = {},
 ) : JPanel(BorderLayout()) {
 
@@ -52,6 +53,9 @@ class SparseCloneFormPanel(
 
     init {
         configureFields()
+        if (!initialUrl.isNullOrBlank()) {
+            urlField.text = initialUrl.trim()
+        }
         add(buildContent(), BorderLayout.CENTER)
     }
 

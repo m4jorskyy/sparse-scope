@@ -30,14 +30,18 @@ import javax.swing.JComponent
  */
 object SparseCloneWorkflow {
 
-    fun showStandaloneCloneDialog(project: Project) {
-        val dialog = StandaloneSparseCloneDialog(project)
+    fun showStandaloneCloneDialog(
+        project: Project,
+        initialUrl: String? = null,
+        checkoutListener: CheckoutProvider.Listener? = null,
+    ) {
+        val dialog = StandaloneSparseCloneDialog(project, initialUrl)
         if (!dialog.showAndGet()) return
         val options = dialog.getCloneOptions()
         runTwoStepClone(
             project = project,
             options = options,
-            checkoutListener = CompositeCheckoutListener(project),
+            checkoutListener = checkoutListener ?: CompositeCheckoutListener(project),
         )
     }
 
@@ -170,9 +174,10 @@ object SparseCloneWorkflow {
 
 private class StandaloneSparseCloneDialog(
     project: Project,
+    initialUrl: String? = null,
 ) : DialogWrapper(project, true) {
 
-    private val formPanel = SparseCloneFormPanel(project)
+    private val formPanel = SparseCloneFormPanel(project, initialUrl = initialUrl)
 
     init {
         title = "Clone with Sparse Checkout"

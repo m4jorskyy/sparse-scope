@@ -4,7 +4,10 @@
 
 ## Features
 
-- **2-Step Sparse Clone** (*Get from VCS -> SparseScope (Git Sparse)* and *Git -> Clone with SparseScope (Sparse Checkout)...*):
+- **2-Step Sparse Clone**, accessible from everywhere you normally clone:
+  - **Project Switcher dropdown** (*Open... -> Clone Repository... -> Clone with SparseScope...*)
+  - **Clone Repository dialog (`Repository URL`)**: switch *Version control* to **Git (SparseScope)** or click **SparseScope** right below *Repository URL* in the left sidebar
+  - **Git menu** (*Git -> Clone with SparseScope...*), *File -> New*, and *Welcome Screen*
   1. Downloads metadata with `--no-checkout --sparse --filter=blob:none` by default (automatically falls back if the remote server does not support `--filter`), with collapsible *Advanced Options* for partial-clone filter (`blob:none` / `tree:0` / full), remote branch lookup (`git ls-remote`), and `--depth`.
   2. Opens a folder picker with live `Ctrl+F` / `Cmd+F` search so you choose initial directories before checkout and project import. Canceling automatically cleans up the target directory.
 - **Dedicated `SparseScope` Tool Window**:
