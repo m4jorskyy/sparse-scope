@@ -1,6 +1,19 @@
 # SparseScope
 
-**SparseScope** is a JetBrains IDE plugin (IntelliJ IDEA, WebStorm, PyCharm, GoLand, Rider, PhpStorm, CLion — **2024.3+**) for cloning Git repositories with `sparse-checkout` (`--cone` mode), browsing excluded folders, searching them with `Ctrl+F` / `Cmd+F`, and adding or removing directories safely inside the IDE.
+[![Latest Release](https://img.shields.io/github/v/release/m4jorskyy/sparse-scope?label=Download%20Latest)](https://github.com/m4jorskyy/sparse-scope/releases/latest)
+[![Build & Test](https://github.com/m4jorskyy/sparse-scope/actions/workflows/build.yml/badge.svg)](https://github.com/m4jorskyy/sparse-scope/actions/workflows/build.yml)
+
+**SparseScope** is a JetBrains IDE plugin (IntelliJ IDEA, GoLand, WebStorm, PyCharm, Rider, PhpStorm, CLion — **2024.3+**) for cloning Git repositories with `sparse-checkout` (`--cone` mode), browsing excluded folders, searching them with `Ctrl+F` / `Cmd+F`, and adding or removing directories safely inside the IDE.
+
+## Download & Install
+
+- **Direct download (latest `.zip`):** https://github.com/m4jorskyy/sparse-scope/releases/latest/download/sparse-scope.zip
+- **All releases & changelogs:** https://github.com/m4jorskyy/sparse-scope/releases
+
+### Installing in any JetBrains IDE
+1. Download [`sparse-scope.zip`](https://github.com/m4jorskyy/sparse-scope/releases/latest/download/sparse-scope.zip) (do **not** unzip it).
+2. Open **Settings / Preferences -> Plugins -> ⚙️ (gear icon) -> Install Plugin from Disk...**
+3. Select the downloaded `.zip` archive and restart the IDE if prompted.
 
 ## Features
 
@@ -18,7 +31,7 @@
   - **Dirty-file removal safety**: inspects `git status --porcelain=v1 -z -uall` before excluding folders, warns with the list of uncommitted files, and never deletes untracked/ignored files.
   - Works in normal Git repos (*Enable Sparse Checkout...*), detects legacy `non-cone` repos safely, and supports multi-root Git projects.
 
-## Build & Run
+## Build & Run from Source
 
 Requires JDK 21+ (or a bundled JetBrains Runtime).
 
@@ -37,6 +50,15 @@ To build locally against an installed JetBrains IDE without downloading an IDE d
 
 ```bash
 ./gradlew test buildPlugin -PlocalIdePath="/Applications/IntelliJ IDEA.app"
+```
+
+### Creating a New Release
+
+Push a semver tag `vX.Y.Z` to trigger the automated GitHub Release workflow:
+
+```bash
+git tag v0.2.0
+git push origin v0.2.0
 ```
 
 ## License
