@@ -158,10 +158,11 @@ object SparseCloneWorkflow {
                     VfsUtil.markDirtyAndRefresh(false, true, true, vf)
                 }
 
-                ApplicationManager.getApplication().invokeLater {
-                    checkoutListener.directoryCheckedOut(targetDir.toFile(), GitVcs.getKey())
-                    checkoutListener.checkoutCompleted()
-                }
+                // CheckoutListeners (ProjectDirCheckoutListener / PlatformProjectCheckoutListener)
+                // require a non-EDT thread and will display the native "Open Project" dialog.
+                indicator.text = "Opening project..."
+                checkoutListener.directoryCheckedOut(targetDir.toFile(), GitVcs.getKey())
+                checkoutListener.checkoutCompleted()
             }
         }.queue()
     }
