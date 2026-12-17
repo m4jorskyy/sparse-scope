@@ -23,6 +23,14 @@ class SparseGitCheckoutProvider : CheckoutProviderEx() {
     override fun doCheckout(
         project: Project,
         listener: CheckoutProvider.Listener?,
+    ) {
+        doCheckout(project, listener, null)
+    }
+
+    @Suppress("OVERRIDE_DEPRECATION")
+    override fun doCheckout(
+        project: Project,
+        listener: CheckoutProvider.Listener?,
         predefinedRepositoryUrl: String?,
     ) {
         SparseCloneWorkflow.showStandaloneCloneDialog(
