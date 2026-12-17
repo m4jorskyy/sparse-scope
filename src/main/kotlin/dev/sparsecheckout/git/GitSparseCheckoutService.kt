@@ -390,7 +390,6 @@ class GitSparseCheckoutService {
             LOG.warn("GitBinaryHandler ls-tree failed (${binaryError.message}); retrying with GitLineHandler.")
             val lineHandler = GitLineHandler(project, repoRoot.toFile(), GitCommand.LS_TREE)
             lineHandler.setSilent(true)
-            lineHandler.addConfigParameters("core.quotepath=false")
             val url = remoteUrl ?: resolveOriginUrl(project, repoRoot)
             if (!url.isNullOrBlank()) lineHandler.setUrl(url)
             lineHandler.addParameters("-r", "-d", "--name-only", treeSha)
