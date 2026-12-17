@@ -60,7 +60,7 @@ class SparseFolderSelectionDialog(
         header.add(subtitle)
 
         val hint = JBLabel(
-            "In --cone mode, root-level files are always checked out. Leaving all folders unchecked materializes root files only."
+            "In --cone mode, root-level files are always checked out. Tip: use Shift+Click or Shift+Arrows + Space to select a group of folders."
         )
         hint.foreground = UIUtil.getContextHelpForeground()
         hint.font = JBUI.Fonts.smallFont()

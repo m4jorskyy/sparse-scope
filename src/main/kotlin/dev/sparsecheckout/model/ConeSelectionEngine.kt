@@ -143,6 +143,48 @@ object ConeSelectionEngine {
         return current
     }
 
+    fun deselectAll(paths: Iterable<String>, current: ConeSelectionState, tree: DirectoryTree): ConeSelectionState {
+        val canonicalTargets = normalize(paths.toSet())
+        if (canonicalTargets.isEmpty()) return current
+        var next = current
+        for (path in canonicalTargets) {
+            next = deselect(path, next, tree)
+        }
+        return next
+    }
+
+    fun applyGroupSelection(
+        paths: Collection<String>,
+        check: Boolean,
+        current: ConeSelectionState,
+        tree: DirectoryTree,
+    ): ConeSelectionState {
+        if (paths.isEmpty()) return current
+        return if (check) {
+            selectAll(paths, current)
+        } else {
+            deselectAll(paths, current, tree)
+        }
+    }
+
+    /**
+     * Resolves the contiguous slice of currently visible paths between [anchorPath] and [targetPath]
+     * (inclusive, in either direction) for Shift+Click range selection.
+     */
+    fun resolveVisibleRange(
+        visiblePaths: List<String>,
+        anchorPath: String?,
+        targetPath: String,
+    ): List<String> {
+        val targetIdx = visiblePaths.indexOf(targetPath)
+        if (targetIdx < 0) return emptyList()
+        val anchorIdx = if (anchorPath != null) visiblePaths.indexOf(anchorPath) else -1
+        if (anchorIdx < 0) return listOf(targetPath)
+        val from = minOf(anchorIdx, targetIdx)
+        val to = maxOf(anchorIdx, targetIdx)
+        return visiblePaths.subList(from, to + 1)
+    }
+
     fun toggle(path: String, current: ConeSelectionState, tree: DirectoryTree): ConeSelectionState {
         return when (current.checkStateOf(path)) {
             CheckState.CHECKED -> deselect(path, current, tree)

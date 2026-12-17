@@ -66,6 +66,8 @@ class SparseDirectoryTreePanel(
     private var statusFilter: StatusFilter = StatusFilter.ALL
     private var compactMiddlePaths: Boolean = true
     private var hoveredRow: Int = -1
+    private var selectionAnchorPath: String? = null
+    private var lastCheckboxToggleChecked: Boolean? = null
 
     private val searchAlarm = Alarm(Alarm.ThreadToUse.POOLED_THREAD, this)
     private val rebuildGeneration = AtomicLong(0L)
@@ -80,7 +82,18 @@ class SparseDirectoryTreePanel(
 
     private val rootTreeNode = DefaultMutableTreeNode("ROOT")
     private val treeModel = DefaultTreeModel(rootTreeNode)
-    private val tree = Tree(treeModel)
+    private val tree: Tree = object : Tree(treeModel) {
+        override fun processMouseEvent(e: MouseEvent) {
+            if (e.id == MouseEvent.MOUSE_PRESSED &&
+                SwingUtilities.isLeftMouseButton(e) &&
+                !e.isPopupTrigger &&
+                handleCheckboxMousePress(e)
+            ) {
+                return
+            }
+            super.processMouseEvent(e)
+        }
+    }
 
     init {
         com.intellij.openapi.util.Disposer.register(parentDisposable, this)
@@ -98,8 +111,12 @@ class SparseDirectoryTreePanel(
         this.directoryTree = tree
         this.activeSelection = ConeSelectionState.fromRoots(activeRoots)
         this.pendingSelection = ConeSelectionState.fromRoots(pendingRoots)
-        if (clearSearch && searchField.text.isNotEmpty()) {
-            searchField.text = ""
+        if (clearSearch) {
+            selectionAnchorPath = null
+            lastCheckboxToggleChecked = null
+            if (searchField.text.isNotEmpty()) {
+                searchField.text = ""
+            }
         }
         scheduleRebuild(immediate = true, preserveExpansion = !clearSearch)
         notifyDiffChanged()
@@ -207,7 +224,7 @@ class SparseDirectoryTreePanel(
     private fun setupTree() {
         tree.isRootVisible = false
         tree.showsRootHandles = true
-        tree.selectionModel.selectionMode = TreeSelectionModel.SINGLE_TREE_SELECTION
+        tree.selectionModel.selectionMode = TreeSelectionModel.DISCONTIGUOUS_TREE_SELECTION
         tree.rowHeight = JBUI.scale(24)
         tree.emptyText.text = "No folders to display"
         tree.cellRenderer = SparseTreeCellRenderer()
@@ -243,15 +260,7 @@ class SparseDirectoryTreePanel(
 
                 val path = tree.getPathForLocation(e.x, e.y) ?: return
                 val bounds = tree.getPathBounds(path) ?: return
-                val node = (path.lastPathComponent as? DefaultMutableTreeNode)?.userObject as? DisplayTreeNode ?: return
-
-                val relX = e.x - bounds.x
-                val checkHitWidth = JBUI.scale(CHECKBOX_HIT_WIDTH)
-                if (relX in 0..checkHitWidth) {
-                    togglePath(node.fullPath)
-                    e.consume()
-                    return
-                }
+                val node = displayNodeAtPath(path) ?: return
 
                 // Inline quick-add "+" button on right edge of visible viewport row
                 if (onQuickAdd != null && node.activeCheckState != CheckState.CHECKED) {
@@ -264,6 +273,12 @@ class SparseDirectoryTreePanel(
                         return
                     }
                 }
+
+                // Track plain row clicks as anchor so a subsequent Shift+Click on another checkbox works cleanly.
+                if (!e.isShiftDown && !e.isControlDown && !e.isMetaDown) {
+                    selectionAnchorPath = node.fullPath
+                    lastCheckboxToggleChecked = null
+                }
             }
 
             override fun mouseReleased(e: MouseEvent) {
@@ -275,18 +290,26 @@ class SparseDirectoryTreePanel(
 
         tree.addKeyListener(object : KeyAdapter() {
             override fun keyPressed(e: KeyEvent) {
-                val node = selectedDisplayNode() ?: return
+                val selectedNodes = selectedDisplayNodes()
+                if (selectedNodes.isEmpty()) return
                 when {
                     e.keyCode == KeyEvent.VK_SPACE -> {
-                        togglePath(node.fullPath)
+                        if (selectedNodes.size > 1) {
+                            val shouldCheck = selectedNodes.any { it.pendingCheckState != CheckState.CHECKED }
+                            applyGroupToggle(selectedNodes.map { it.fullPath }, shouldCheck)
+                        } else {
+                            togglePath(selectedNodes.first().fullPath)
+                        }
                         e.consume()
                     }
                     e.keyCode == KeyEvent.VK_ENTER &&
                         (e.isControlDown || e.isMetaDown || e.isAltDown) &&
-                        onQuickAdd != null &&
-                        node.activeCheckState != CheckState.CHECKED -> {
-                        onQuickAdd.invoke(node.fullPath)
-                        e.consume()
+                        onQuickAdd != null -> {
+                        val node = selectedNodes.first()
+                        if (node.activeCheckState != CheckState.CHECKED) {
+                            onQuickAdd.invoke(node.fullPath)
+                            e.consume()
+                        }
                     }
                 }
             }
@@ -321,10 +344,33 @@ class SparseDirectoryTreePanel(
 
     private fun showContextMenu(e: MouseEvent) {
         val path = tree.getPathForLocation(e.x, e.y) ?: return
-        tree.selectionPath = path
-        val node = (path.lastPathComponent as? DefaultMutableTreeNode)?.userObject as? DisplayTreeNode ?: return
+        val node = displayNodeAtPath(path) ?: return
+        if (!tree.isPathSelected(path)) {
+            tree.selectionPath = path
+            selectionAnchorPath = node.fullPath
+            lastCheckboxToggleChecked = null
+        }
 
+        val selectedNodes = selectedDisplayNodes()
         val popup = JPopupMenu()
+        if (selectedNodes.size > 1) {
+            val selectedPaths = selectedNodes.map { it.fullPath }
+            if (selectedNodes.any { it.pendingCheckState != CheckState.CHECKED }) {
+                val includeAll = JMenuItem("Mark ${selectedNodes.size} Selected Folders for Inclusion")
+                includeAll.addActionListener { applyGroupToggle(selectedPaths, check = true) }
+                popup.add(includeAll)
+            }
+            if (selectedNodes.any { it.pendingCheckState != CheckState.UNCHECKED }) {
+                val excludeAll = JMenuItem("Mark ${selectedNodes.size} Selected Folders for Exclusion")
+                excludeAll.addActionListener { applyGroupToggle(selectedPaths, check = false) }
+                popup.add(excludeAll)
+            }
+            if (popup.componentCount > 0) {
+                popup.show(tree, e.x, e.y)
+            }
+            return
+        }
+
         if (onQuickAdd != null && node.activeCheckState != CheckState.CHECKED) {
             val addNowItem = JMenuItem("Add '${node.fullPath}' Now", SparseIcons.QuickAdd)
             addNowItem.addActionListener { onQuickAdd.invoke(node.fullPath) }
@@ -336,6 +382,8 @@ class SparseDirectoryTreePanel(
             CheckState.CHECKED -> {
                 val excludeItem = JMenuItem("Mark for Exclusion")
                 excludeItem.addActionListener {
+                    selectionAnchorPath = node.fullPath
+                    lastCheckboxToggleChecked = false
                     pendingSelection = ConeSelectionEngine.deselect(node.fullPath, pendingSelection, directoryTree)
                     scheduleRebuild(immediate = true, preserveExpansion = true)
                     notifyDiffChanged()
@@ -345,6 +393,8 @@ class SparseDirectoryTreePanel(
             CheckState.INDETERMINATE -> {
                 val includeAllItem = JMenuItem("Include Entire Folder")
                 includeAllItem.addActionListener {
+                    selectionAnchorPath = node.fullPath
+                    lastCheckboxToggleChecked = true
                     pendingSelection = ConeSelectionEngine.select(node.fullPath, pendingSelection)
                     scheduleRebuild(immediate = true, preserveExpansion = true)
                     notifyDiffChanged()
@@ -353,6 +403,8 @@ class SparseDirectoryTreePanel(
 
                 val excludeAllItem = JMenuItem("Exclude Entire Subtree")
                 excludeAllItem.addActionListener {
+                    selectionAnchorPath = node.fullPath
+                    lastCheckboxToggleChecked = false
                     pendingSelection = ConeSelectionEngine.deselect(node.fullPath, pendingSelection, directoryTree)
                     scheduleRebuild(immediate = true, preserveExpansion = true)
                     notifyDiffChanged()
@@ -362,6 +414,8 @@ class SparseDirectoryTreePanel(
             CheckState.UNCHECKED -> {
                 val includeItem = JMenuItem("Mark for Inclusion")
                 includeItem.addActionListener {
+                    selectionAnchorPath = node.fullPath
+                    lastCheckboxToggleChecked = true
                     pendingSelection = ConeSelectionEngine.select(node.fullPath, pendingSelection)
                     scheduleRebuild(immediate = true, preserveExpansion = true)
                     notifyDiffChanged()
@@ -373,8 +427,90 @@ class SparseDirectoryTreePanel(
         popup.show(tree, e.x, e.y)
     }
 
-    private fun togglePath(path: String) {
+    /**
+     * Intercepts checkbox clicks before BasicTreeUI runs so clicking a checkbox inside an existing
+     * Shift/Cmd multi-selection toggles the whole selected group instead of collapsing selection first.
+     */
+    private fun handleCheckboxMousePress(e: MouseEvent): Boolean {
+        val path = tree.getPathForLocation(e.x, e.y) ?: return false
+        val bounds = tree.getPathBounds(path) ?: return false
+        val node = displayNodeAtPath(path) ?: return false
+
+        val relX = e.x - bounds.x
+        val checkHitWidth = JBUI.scale(CHECKBOX_HIT_WIDTH)
+        if (relX !in 0..checkHitWidth) return false
+
+        tree.requestFocusInWindow()
+        val selectedNodes = selectedDisplayNodes()
+        when {
+            e.isShiftDown -> toggleShiftRange(node)
+            selectedNodes.size > 1 && tree.isPathSelected(path) -> {
+                val shouldCheck = node.pendingCheckState != CheckState.CHECKED
+                applyGroupToggle(selectedNodes.map { it.fullPath }, shouldCheck)
+            }
+            else -> togglePath(node.fullPath, selectOnlyToggled = true)
+        }
+        e.consume()
+        return true
+    }
+
+    private fun togglePath(path: String, selectOnlyToggled: Boolean = false) {
         pendingSelection = ConeSelectionEngine.toggle(path, pendingSelection, directoryTree)
+        selectionAnchorPath = path
+        lastCheckboxToggleChecked = (pendingSelection.checkStateOf(path) == CheckState.CHECKED)
+        if (selectOnlyToggled) {
+            scheduleRebuild(
+                immediate = true,
+                preserveExpansion = true,
+                overrideSelectedPaths = setOf(path),
+                overrideAnchorPath = path,
+                overrideLeadPath = path,
+            )
+        } else {
+            scheduleRebuild(immediate = true, preserveExpansion = true)
+        }
+        notifyDiffChanged()
+    }
+
+    private fun toggleShiftRange(targetNode: DisplayTreeNode) {
+        val visiblePaths = collectVisibleRowPaths()
+        val anchor = selectionAnchorPath ?: displayNodeAtPath(tree.anchorSelectionPath)?.fullPath
+        val rangePaths = ConeSelectionEngine.resolveVisibleRange(visiblePaths, anchor, targetNode.fullPath)
+        if (rangePaths.isEmpty()) {
+            togglePath(targetNode.fullPath)
+            return
+        }
+
+        val shouldCheck = lastCheckboxToggleChecked ?: (targetNode.pendingCheckState != CheckState.CHECKED)
+        if (selectionAnchorPath == null) {
+            selectionAnchorPath = anchor ?: targetNode.fullPath
+        }
+        lastCheckboxToggleChecked = shouldCheck
+        pendingSelection = ConeSelectionEngine.applyGroupSelection(
+            paths = rangePaths,
+            check = shouldCheck,
+            current = pendingSelection,
+            tree = directoryTree,
+        )
+        scheduleRebuild(
+            immediate = true,
+            preserveExpansion = true,
+            overrideSelectedPaths = rangePaths.toSet(),
+            overrideAnchorPath = selectionAnchorPath,
+            overrideLeadPath = targetNode.fullPath,
+        )
+        notifyDiffChanged()
+    }
+
+    private fun applyGroupToggle(paths: Collection<String>, check: Boolean) {
+        if (paths.isEmpty()) return
+        lastCheckboxToggleChecked = check
+        pendingSelection = ConeSelectionEngine.applyGroupSelection(
+            paths = paths,
+            check = check,
+            current = pendingSelection,
+            tree = directoryTree,
+        )
         scheduleRebuild(immediate = true, preserveExpansion = true)
         notifyDiffChanged()
     }
@@ -390,16 +526,36 @@ class SparseDirectoryTreePanel(
         }
     }
 
-    private fun selectedDisplayNode(): DisplayTreeNode? {
-        val node = tree.lastSelectedPathComponent as? DefaultMutableTreeNode ?: return null
+    private fun displayNodeAtPath(treePath: TreePath?): DisplayTreeNode? {
+        val node = treePath?.lastPathComponent as? DefaultMutableTreeNode ?: return null
         return node.userObject as? DisplayTreeNode
+    }
+
+    private fun selectedDisplayNodes(): List<DisplayTreeNode> {
+        return tree.selectionPaths.orEmpty().mapNotNull(::displayNodeAtPath)
+    }
+
+    private fun collectVisibleRowPaths(): List<String> {
+        val count = tree.rowCount
+        if (count <= 0) return emptyList()
+        val result = ArrayList<String>(count)
+        for (row in 0 until count) {
+            displayNodeAtPath(tree.getPathForRow(row))?.fullPath?.let { result.add(it) }
+        }
+        return result
     }
 
     private fun notifyDiffChanged() {
         onSelectionChanged?.invoke(getCurrentDiff())
     }
 
-    private fun scheduleRebuild(immediate: Boolean, preserveExpansion: Boolean) {
+    private fun scheduleRebuild(
+        immediate: Boolean,
+        preserveExpansion: Boolean,
+        overrideSelectedPaths: Set<String>? = null,
+        overrideAnchorPath: String? = null,
+        overrideLeadPath: String? = null,
+    ) {
         if (disposed) return
         val generation = rebuildGeneration.incrementAndGet()
         val snapshotTree = directoryTree
@@ -421,7 +577,14 @@ class SparseDirectoryTreePanel(
                 searchQuery = snapshotQuery,
                 compactMiddlePaths = snapshotCompact,
             )
-            applyTreeResult(result, snapshotQuery, preserveExpansion)
+            applyTreeResult(
+                result = result,
+                query = snapshotQuery,
+                preserveExpansion = preserveExpansion,
+                overrideSelectedPaths = overrideSelectedPaths,
+                overrideAnchorPath = overrideAnchorPath,
+                overrideLeadPath = overrideLeadPath,
+            )
             return
         }
 
@@ -447,7 +610,15 @@ class SparseDirectoryTreePanel(
                 ApplicationManager.getApplication().invokeLater(
                     {
                         if (disposed || rebuildGeneration.get() != generation) return@invokeLater
-                        applyTreeResult(result, snapshotQuery, preserveExpansion, prebuiltRoots)
+                        applyTreeResult(
+                            result = result,
+                            query = snapshotQuery,
+                            preserveExpansion = preserveExpansion,
+                            prebuiltRoots = prebuiltRoots,
+                            overrideSelectedPaths = overrideSelectedPaths,
+                            overrideAnchorPath = overrideAnchorPath,
+                            overrideLeadPath = overrideLeadPath,
+                        )
                     },
                     ModalityState.any(),
                 )
@@ -461,9 +632,18 @@ class SparseDirectoryTreePanel(
         query: String,
         preserveExpansion: Boolean,
         prebuiltRoots: List<DefaultMutableTreeNode>? = null,
+        overrideSelectedPaths: Set<String>? = null,
+        overrideAnchorPath: String? = null,
+        overrideLeadPath: String? = null,
     ) {
         val previouslyExpanded = if (preserveExpansion) collectExpandedPaths() else emptySet()
-        val previouslySelected = selectedDisplayNode()?.fullPath
+        val targetSelectedPaths = overrideSelectedPaths
+            ?: selectedDisplayNodes().mapTo(LinkedHashSet()) { it.fullPath }
+        val targetAnchorPath = overrideAnchorPath
+            ?: displayNodeAtPath(tree.anchorSelectionPath)?.fullPath
+            ?: selectionAnchorPath
+        val targetLeadPath = overrideLeadPath
+            ?: displayNodeAtPath(tree.leadSelectionPath)?.fullPath
 
         rootTreeNode.removeAllChildren()
         if (prebuiltRoots != null) {
@@ -501,9 +681,7 @@ class SparseDirectoryTreePanel(
             0
         }
 
-        if (previouslySelected != null) {
-            selectByFullPath(TreePath(rootTreeNode), previouslySelected)
-        }
+        restoreSelection(targetSelectedPaths, targetAnchorPath, targetLeadPath)
 
         lastDirectMatchPaths = if (query.isNotBlank()) result.directMatchPaths else emptySet()
         selectMatchesButton.isVisible = query.isNotBlank() &&
@@ -579,21 +757,49 @@ class SparseDirectoryTreePanel(
         return expanded
     }
 
-    private fun selectByFullPath(parentPath: TreePath, targetPath: String): Boolean {
+    private fun restoreSelection(
+        targetSelectedPaths: Set<String>,
+        targetAnchorPath: String?,
+        targetLeadPath: String?,
+    ) {
+        if (targetSelectedPaths.isEmpty() && targetAnchorPath == null && targetLeadPath == null) return
+        val wanted = HashSet<String>(targetSelectedPaths)
+        if (targetAnchorPath != null) wanted.add(targetAnchorPath)
+        if (targetLeadPath != null) wanted.add(targetLeadPath)
+
+        val found = HashMap<String, TreePath>()
+        collectTreePathsByFullPath(TreePath(rootTreeNode), wanted, found)
+
+        if (targetSelectedPaths.isNotEmpty()) {
+            val restored = targetSelectedPaths.mapNotNull { found[it] }
+            if (restored.isNotEmpty()) {
+                tree.selectionPaths = restored.toTypedArray()
+            }
+        }
+        targetAnchorPath?.let { found[it] }?.let { tree.anchorSelectionPath = it }
+        targetLeadPath?.let { found[it] }?.let { tree.leadSelectionPath = it }
+    }
+
+    private fun collectTreePathsByFullPath(
+        parentPath: TreePath,
+        wanted: Set<String>,
+        out: MutableMap<String, TreePath>,
+    ) {
+        if (out.size >= wanted.size) return
         val node = parentPath.lastPathComponent as DefaultMutableTreeNode
         for (i in 0 until node.childCount) {
             val child = node.getChildAt(i) as DefaultMutableTreeNode
             val childPath = parentPath.pathByAddingChild(child)
             val display = child.userObject as? DisplayTreeNode
-            if (display?.fullPath == targetPath) {
-                tree.selectionPath = childPath
-                return true
+            if (display != null && display.fullPath in wanted) {
+                out[display.fullPath] = childPath
+                if (out.size >= wanted.size) return
             }
-            if (tree.isExpanded(childPath) && selectByFullPath(childPath, targetPath)) {
-                return true
+            if (tree.isExpanded(childPath)) {
+                collectTreePathsByFullPath(childPath, wanted, out)
+                if (out.size >= wanted.size) return
             }
         }
-        return false
     }
 
     override fun dispose() {

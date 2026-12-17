@@ -160,4 +160,69 @@ class ConeSelectionEngineTest {
 
         assertEquals(setOf("services", "docs", "libs/common"), updated.selectedRoots)
     }
+
+    @Test
+    fun `resolveVisibleRange handles forward, backward, and missing anchor ranges`() {
+        val visible = listOf(
+            "services",
+            "services/auth",
+            "services/billing",
+            "services/orders",
+            "libs",
+            "docs",
+        )
+
+        assertEquals(
+            listOf("services/auth", "services/billing", "services/orders"),
+            ConeSelectionEngine.resolveVisibleRange(visible, "services/auth", "services/orders"),
+        )
+        assertEquals(
+            listOf("services/auth", "services/billing", "services/orders"),
+            ConeSelectionEngine.resolveVisibleRange(visible, "services/orders", "services/auth"),
+        )
+        assertEquals(
+            listOf("libs"),
+            ConeSelectionEngine.resolveVisibleRange(visible, null, "libs"),
+        )
+        assertEquals(
+            listOf("libs"),
+            ConeSelectionEngine.resolveVisibleRange(visible, "nonexistent", "libs"),
+        )
+        assertEquals(
+            emptyList<String>(),
+            ConeSelectionEngine.resolveVisibleRange(visible, "services", "nonexistent"),
+        )
+    }
+
+    @Test
+    fun `deselectAll and applyGroupSelection toggle groups cleanly with sibling expansion`() {
+        val initial = ConeSelectionState.fromRoots(setOf("services", "docs"))
+
+        val afterGroupUncheck = ConeSelectionEngine.applyGroupSelection(
+            paths = listOf("services/auth", "services/orders"),
+            check = false,
+            current = initial,
+            tree = sampleTree,
+        )
+        assertEquals(setOf("services/billing", "docs"), afterGroupUncheck.selectedRoots)
+
+        val afterGroupCheck = ConeSelectionEngine.applyGroupSelection(
+            paths = listOf("services/auth", "libs/common", "libs/logging"),
+            check = true,
+            current = afterGroupUncheck,
+            tree = sampleTree,
+        )
+        assertEquals(
+            setOf("services/auth", "services/billing", "docs", "libs/common", "libs/logging"),
+            afterGroupCheck.selectedRoots,
+        )
+
+        // Parent + child together in deselectAll should collapse cleanly without leaving orphans
+        val cleared = ConeSelectionEngine.deselectAll(
+            listOf("services", "services/billing", "libs/common"),
+            afterGroupCheck,
+            sampleTree,
+        )
+        assertEquals(setOf("docs", "libs/logging"), cleared.selectedRoots)
+    }
 }
