@@ -1,6 +1,7 @@
 package dev.sparsecheckout.search
 
 import dev.sparsecheckout.model.CheckState
+import dev.sparsecheckout.model.ConeSelectionEngine
 import dev.sparsecheckout.model.ConeSelectionState
 import dev.sparsecheckout.model.DirectoryTree
 import dev.sparsecheckout.model.StatusFilter
@@ -10,22 +11,94 @@ import org.junit.jupiter.api.Test
 class DirectorySearchAndCompactTreeTest {
 
     @Test
-    fun `matcher supports path fragments, multi-token AND, and folder subsequence`() {
+    fun `matcher supports path fragments, multiple OR terms, quotes, and word-boundary subsequence`() {
         val path = "backend/services/order-service/api"
 
         val frag = DirectorySearchMatcher.match(path, "services/order")
         assertNotNull(frag)
         assertTrue(frag!!.matchedIndices.isNotEmpty())
 
-        val multi = DirectorySearchMatcher.match(path, "backend api")
-        assertNotNull(multi)
-
         val subseq = DirectorySearchMatcher.match("services/order-service", "ordsvc")
         assertNotNull(subseq)
         assertEquals(6, subseq!!.matchedIndices.size)
 
+        // Word-boundary anchor avoids noisy false positives like "auth" matching "default-handler"
+        assertNull(DirectorySearchMatcher.match("services/default-handler", "auth"))
+
         assertNull(DirectorySearchMatcher.match(path, "billing"))
-        assertNull(DirectorySearchMatcher.match(path, "backend missing"))
+        assertEquals(
+            listOf("billing", "orders", "auth"),
+            DirectorySearchMatcher.parseTerms("billing, orders; auth"),
+        )
+        assertEquals(
+            listOf("shared utils", "billing"),
+            DirectorySearchMatcher.parseTerms("\"shared utils\" billing"),
+        )
+    }
+
+    @Test
+    fun `multi-folder search works with space, comma, and semicolon separators`() {
+        val tree = DirectoryTree.fromPaths(
+            listOf(
+                "services/auth",
+                "services/billing",
+                "services/orders",
+                "services/notifications",
+                "libs/common",
+                "libs/shared utils",
+            )
+        )
+
+        for (query in listOf(
+            "auth billing common",
+            "auth, billing, common",
+            "auth; billing; common",
+            "services/auth, services/billing; libs/common,",
+        )) {
+            val result = CompactTreeBuilder.build(
+                tree = tree,
+                activeSelection = ConeSelectionState.EMPTY,
+                pendingSelection = ConeSelectionState.EMPTY,
+                searchQuery = query,
+                compactMiddlePaths = true,
+            )
+            assertEquals(
+                setOf("services/auth", "services/billing", "libs/common"),
+                result.directMatchPaths,
+                "Failed for query: $query",
+            )
+            assertEquals(3, result.totalDirectMatches, "Failed count for query: $query")
+        }
+
+        // Quoted folder name with space combined with another term
+        val quoted = CompactTreeBuilder.build(
+            tree = tree,
+            activeSelection = ConeSelectionState.EMPTY,
+            pendingSelection = ConeSelectionState.EMPTY,
+            searchQuery = "\"shared utils\" orders",
+            compactMiddlePaths = true,
+        )
+        assertEquals(setOf("libs/shared utils", "services/orders"), quoted.directMatchPaths)
+    }
+
+    @Test
+    fun `selecting multi-folder matches collapses descendants into minimal cone set`() {
+        val tree = DirectoryTree.fromPaths(
+            listOf(
+                "services/billing/api",
+                "services/billing/core",
+                "services/orders/api",
+                "services/auth",
+            )
+        )
+        val result = CompactTreeBuilder.build(
+            tree = tree,
+            activeSelection = ConeSelectionState.EMPTY,
+            pendingSelection = ConeSelectionState.EMPTY,
+            searchQuery = "billing, orders",
+        )
+        val minimal = ConeSelectionEngine.normalize(result.directMatchPaths)
+        assertEquals(setOf("services/billing", "services/orders"), minimal)
     }
 
     @Test
@@ -136,7 +209,7 @@ class DirectorySearchAndCompactTreeTest {
     }
 
     @Test
-    fun `handles 50k directories build and search cleanly`() {
+    fun `handles 50k directories build and multi-folder search cleanly`() {
         val paths = ArrayList<String>(50_000)
         for (domain in 0 until 50) {
             for (service in 0 until 100) {
@@ -152,12 +225,15 @@ class DirectorySearchAndCompactTreeTest {
             tree = tree,
             activeSelection = ConeSelectionState.fromRoots(setOf("domain-1/service-2")),
             pendingSelection = ConeSelectionState.fromRoots(setOf("domain-1/service-2")),
-            searchQuery = "domain-42 service-99",
+            searchQuery = "domain-42/service-99, domain-7/service-88",
             compactMiddlePaths = true,
         )
-        assertEquals(11, result.totalDirectMatches) // service-99 + its 10 modules
-        assertEquals(1, result.roots.size)
-        assertEquals("domain-42/service-99", result.roots.first().fullPath)
+        assertEquals(22, result.totalDirectMatches) // 2 services + 10 modules each
+        assertEquals(2, result.roots.size)
+        assertEquals(
+            setOf("domain-42/service-99", "domain-7/service-88"),
+            result.roots.map { it.fullPath }.toSet(),
+        )
     }
 
     private fun collectPaths(nodes: List<DisplayTreeNode>): Set<String> {

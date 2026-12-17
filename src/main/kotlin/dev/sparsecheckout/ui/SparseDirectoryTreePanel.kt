@@ -74,7 +74,9 @@ class SparseDirectoryTreePanel(
 
     private val searchField = SearchTextField(false)
     private val statusLabel = JBLabel()
+    private val selectMatchesButton = JButton("Select matches")
     private val filterButtons = LinkedHashMap<StatusFilter, JToggleButton>()
+    private var lastDirectMatchPaths: Set<String> = emptySet()
 
     private val rootTreeNode = DefaultMutableTreeNode("ROOT")
     private val treeModel = DefaultTreeModel(rootTreeNode)
@@ -128,7 +130,7 @@ class SparseDirectoryTreePanel(
         topPanel.border = JBUI.Borders.empty(6, 8, 4, 8)
 
         val shortcutHint = if (SystemInfo.isMac) "⌘F / Ctrl+F" else "Ctrl+F"
-        searchField.textEditor.emptyText.text = "Search folders ($shortcutHint)..."
+        searchField.textEditor.emptyText.text = "Search folders ($shortcutHint) — multiple: space, comma or ;"
         searchField.maximumSize = Dimension(Int.MAX_VALUE, searchField.preferredSize.height)
         searchField.addDocumentListener(object : DocumentAdapter() {
             override fun textChanged(e: DocumentEvent) {
@@ -183,10 +185,20 @@ class SparseDirectoryTreePanel(
             controlsRow.add(filterPanel, BorderLayout.WEST)
         }
 
+        val rightControls = JPanel(FlowLayout(FlowLayout.RIGHT, JBUI.scale(6), 0))
+        selectMatchesButton.isFocusable = false
+        selectMatchesButton.font = JBUI.Fonts.smallFont()
+        selectMatchesButton.margin = JBUI.insets(1, 6, 1, 6)
+        selectMatchesButton.isVisible = false
+        selectMatchesButton.toolTipText = "Check all folders matching the current search query"
+        selectMatchesButton.addActionListener { selectCurrentMatches() }
+        rightControls.add(selectMatchesButton)
+
         statusLabel.foreground = UIUtil.getContextHelpForeground()
         statusLabel.font = JBUI.Fonts.smallFont()
         statusLabel.horizontalAlignment = SwingConstants.RIGHT
-        controlsRow.add(statusLabel, BorderLayout.EAST)
+        rightControls.add(statusLabel)
+        controlsRow.add(rightControls, BorderLayout.EAST)
 
         topPanel.add(controlsRow)
         add(topPanel, BorderLayout.NORTH)
@@ -367,6 +379,20 @@ class SparseDirectoryTreePanel(
         notifyDiffChanged()
     }
 
+    private fun selectCurrentMatches() {
+        val matches = lastDirectMatchPaths
+        if (matches.isEmpty()) return
+        var next = pendingSelection
+        for (path in matches) {
+            next = ConeSelectionEngine.select(path, next)
+        }
+        if (next.selectedRoots != pendingSelection.selectedRoots) {
+            pendingSelection = next
+            scheduleRebuild(immediate = true, preserveExpansion = true)
+            notifyDiffChanged()
+        }
+    }
+
     private fun selectedDisplayNode(): DisplayTreeNode? {
         val node = tree.lastSelectedPathComponent as? DefaultMutableTreeNode ?: return null
         return node.userObject as? DisplayTreeNode
@@ -471,6 +497,15 @@ class SparseDirectoryTreePanel(
 
         if (previouslySelected != null) {
             selectByFullPath(TreePath(rootTreeNode), previouslySelected)
+        }
+
+        lastDirectMatchPaths = if (query.isNotBlank()) result.directMatchPaths else emptySet()
+        selectMatchesButton.isVisible = query.isNotBlank() &&
+            lastDirectMatchPaths.isNotEmpty() &&
+            lastDirectMatchPaths.size <= AUTO_EXPAND_LIMIT
+        if (selectMatchesButton.isVisible) {
+            val minimalCount = ConeSelectionEngine.normalize(lastDirectMatchPaths).size
+            selectMatchesButton.text = "Select $minimalCount ${if (minimalCount == 1) "match" else "matches"}"
         }
 
         statusLabel.text = when {

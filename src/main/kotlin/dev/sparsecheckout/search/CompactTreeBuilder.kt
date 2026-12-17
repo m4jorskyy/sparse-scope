@@ -22,6 +22,7 @@ data class DisplayTreeNode(
 data class CompactTreeResult(
     val roots: List<DisplayTreeNode>,
     val totalDirectMatches: Int,
+    val directMatchPaths: Set<String>,
     val isFiltered: Boolean,
 )
 
@@ -46,7 +47,12 @@ object CompactTreeBuilder {
         compactMiddlePaths: Boolean = true,
     ): CompactTreeResult {
         if (tree.isEmpty) {
-            return CompactTreeResult(emptyList(), 0, searchQuery.isNotBlank() || statusFilter != StatusFilter.ALL)
+            return CompactTreeResult(
+                roots = emptyList(),
+                totalDirectMatches = 0,
+                directMatchPaths = emptySet(),
+                isFiltered = searchQuery.isNotBlank() || statusFilter != StatusFilter.ALL,
+            )
         }
 
         val trimmedQuery = searchQuery.trim()
@@ -143,6 +149,7 @@ object CompactTreeBuilder {
         return CompactTreeResult(
             roots = rootNodes,
             totalDirectMatches = if (hasQuery) directMatchedVisible.size else visibleNodes.size,
+            directMatchPaths = if (hasQuery) directMatchedVisible else emptySet(),
             isFiltered = hasQuery || statusFilter != StatusFilter.ALL,
         )
     }

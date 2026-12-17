@@ -25,7 +25,7 @@
   2. Opens a folder picker with live `Ctrl+F` / `Cmd+F` search so you choose initial directories before checkout and project import. Canceling automatically cleans up the target directory.
 - **Dedicated `SparseScope` Tool Window**:
   - Displays the full folder hierarchy from `HEAD` (`git ls-tree -r -d -z`, cached by `HEAD^{tree}` SHA) with clear visual distinction between checked-out and excluded folders.
-  - Instant `Ctrl+F` / `Cmd+F` path search with match highlighting, *Compact Middle Paths*, quick status filters (`All` / `Checked-out` / `Excluded`), and a 250-node auto-expand cap for large monorepos (up to ~50k folders).
+  - Instant `Ctrl+F` / `Cmd+F` path search — including **multi-folder search** separated by spaces, commas (`,`), or semicolons (`;`) with one-click **Select matches**, match highlighting, *Compact Middle Paths*, quick status filters (`All` / `Checked-out` / `Excluded`), and a 250-node auto-expand cap for large monorepos (up to ~50k folders).
   - **Hybrid add/remove workflow**: 1-click inline `+` button (or context menu / `Ctrl+Enter`) for immediate folder addition, plus tri-state checkboxes + **Apply** bar for batched additions and removals.
   - **Automatic `--cone` sibling expansion**: unchecking a child of an included parent automatically replaces the parent rule with the remaining sibling folders.
   - **Dirty-file removal safety**: inspects `git status --porcelain=v1 -z -uall` before excluding folders, warns with the list of uncommitted files, and never deletes untracked/ignored files.
