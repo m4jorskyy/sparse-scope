@@ -51,9 +51,9 @@ class RealGitSparseCheckoutIntegrationTest {
         assertTrue(tree.contains("services/orders"))
         assertTrue(tree.contains("libs/shared utils"))
 
-        // Step 2: finalize cone checkout with `services` selected
+        // Step 2: finalize cone checkout with `services` selected (direct CLI args, no --stdin)
         git(cloneDir, "sparse-checkout", "init", "--cone")
-        git(cloneDir, "sparse-checkout", "set", "--cone", "--stdin", stdin = "services\n")
+        git(cloneDir, "sparse-checkout", "set", "--cone", "--", "services")
         git(cloneDir, "checkout")
 
         assertTrue(Files.exists(cloneDir.resolve("README.md")))
@@ -61,8 +61,8 @@ class RealGitSparseCheckoutIntegrationTest {
         assertTrue(Files.exists(cloneDir.resolve("services/orders/Orders.kt")))
         assertFalse(Files.exists(cloneDir.resolve("libs/shared utils/Util.kt")))
 
-        // Quick 1-click add of directory with spaces
-        git(cloneDir, "sparse-checkout", "add", "--stdin", stdin = "libs/shared utils\n")
+        // Quick 1-click add of directory with spaces via direct CLI argument
+        git(cloneDir, "sparse-checkout", "add", "--", "libs/shared utils")
         assertTrue(Files.exists(cloneDir.resolve("libs/shared utils/Util.kt")))
 
         val activeList = GitOutputParsers.parseSparseCheckoutList(
@@ -93,8 +93,8 @@ class RealGitSparseCheckoutIntegrationTest {
         git(cloneDir, "checkout", "--", "services/orders/Orders.kt")
         Files.delete(cloneDir.resolve("services/orders/local.tmp"))
 
-        val targetStdin = diff.targetConePaths.sorted().joinToString("\n", postfix = "\n")
-        git(cloneDir, "sparse-checkout", "set", "--cone", "--stdin", stdin = targetStdin)
+        val targetDirs = diff.targetConePaths.sorted().toTypedArray()
+        git(cloneDir, "sparse-checkout", "set", "--cone", "--", *targetDirs)
 
         assertTrue(Files.exists(cloneDir.resolve("services/auth/Auth.kt")))
         assertTrue(Files.exists(cloneDir.resolve("services/billing/Billing.kt")))

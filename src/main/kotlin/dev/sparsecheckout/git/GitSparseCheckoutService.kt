@@ -9,8 +9,6 @@ import git4idea.commands.*
 import git4idea.config.GitExecutable
 import git4idea.config.GitExecutableManager
 import java.io.File
-import java.io.OutputStream
-import java.nio.charset.StandardCharsets
 import java.nio.file.Files
 import java.nio.file.Path
 import java.util.Collections
@@ -43,6 +41,7 @@ class GitSparseCheckoutService {
 
     companion object {
         private const val MAX_CACHED_TREES = 16
+        private const val CLI_BATCH_SIZE = 150
 
         fun getInstance(): GitSparseCheckoutService = service()
     }
@@ -164,15 +163,19 @@ class GitSparseCheckoutService {
         repoRoot: Path,
         selectedDirs: Set<String>,
         remoteUrl: String? = null,
+        onProgressLine: (String) -> Unit = {},
     ) {
         val url = remoteUrl ?: resolveOriginUrl(project, repoRoot)
         runSparseInitCone(project, repoRoot, url)
-        runSparseSet(project, repoRoot, selectedDirs, url)
+        runSparseSet(project, repoRoot, selectedDirs, url, onProgressLine)
 
         val treeSha = resolveHeadTreeSha(project, repoRoot)
         if (treeSha != null) {
             val checkoutHandler = GitLineHandler(project, repoRoot.toFile(), GitCommand.CHECKOUT)
             if (!url.isNullOrBlank()) checkoutHandler.setUrl(url)
+            checkoutHandler.addLineListener { line, _ ->
+                if (line.isNotBlank()) onProgressLine(line.trim())
+            }
             val checkoutResult = Git.getInstance().runCommand(checkoutHandler)
             if (!checkoutResult.success()) {
                 throw SparseCheckoutException(
@@ -218,44 +221,51 @@ class GitSparseCheckoutService {
         return GitOutputParsers.parsePorcelainStatusNullSeparated(bytes)
     }
 
-    fun addSingleDirectory(project: Project, repoRoot: Path, directory: String) {
+    fun addSingleDirectory(
+        project: Project,
+        repoRoot: Path,
+        directory: String,
+        onProgressLine: (String) -> Unit = {},
+    ) {
         val normalized = DirectoryTree.normalizePath(directory)
         if (normalized.isEmpty()) return
         val remoteUrl = resolveOriginUrl(project, repoRoot)
-        val handler = GitLineHandler(project, repoRoot.toFile(), GitSparseCommands.SPARSE_CHECKOUT)
-        if (!remoteUrl.isNullOrBlank()) handler.setUrl(remoteUrl)
-        handler.addParameters("add", "--stdin")
-        handler.setInputProcessor { out: OutputStream ->
-            out.write("$normalized\n".toByteArray(StandardCharsets.UTF_8))
-            out.flush()
-        }
-        val result = Git.getInstance().runCommand(handler)
-        if (!result.success()) {
-            throw SparseCheckoutException(
-                message = "Failed to add '$normalized' to sparse-checkout: ${result.errorOutputAsJoinedString}",
-                stderr = result.errorOutputAsJoinedString,
-            )
-        }
+        runSparseAdd(project, repoRoot, setOf(normalized), remoteUrl, onProgressLine)
     }
 
-    fun applySelection(project: Project, repoRoot: Path, diff: SelectionDiff): String {
+    fun applySelection(
+        project: Project,
+        repoRoot: Path,
+        diff: SelectionDiff,
+        onProgressLine: (String) -> Unit = {},
+    ): String {
         if (!diff.hasChanges) return ""
         val remoteUrl = resolveOriginUrl(project, repoRoot)
         return if (diff.isPurelyAdditive) {
-            runSparseAdd(project, repoRoot, diff.addedPaths, remoteUrl)
+            runSparseAdd(project, repoRoot, diff.addedPaths, remoteUrl, onProgressLine)
         } else {
-            runSparseSet(project, repoRoot, diff.targetConePaths, remoteUrl)
+            runSparseSet(project, repoRoot, diff.targetConePaths, remoteUrl, onProgressLine)
         }
     }
 
-    fun enableSparseCheckout(project: Project, repoRoot: Path, selectedDirs: Set<String>): String {
+    fun enableSparseCheckout(
+        project: Project,
+        repoRoot: Path,
+        selectedDirs: Set<String>,
+        onProgressLine: (String) -> Unit = {},
+    ): String {
         val remoteUrl = resolveOriginUrl(project, repoRoot)
         runSparseInitCone(project, repoRoot, remoteUrl)
-        return runSparseSet(project, repoRoot, selectedDirs, remoteUrl)
+        return runSparseSet(project, repoRoot, selectedDirs, remoteUrl, onProgressLine)
     }
 
-    fun convertNonConeToCone(project: Project, repoRoot: Path, selectedDirs: Set<String>): String {
-        return enableSparseCheckout(project, repoRoot, selectedDirs)
+    fun convertNonConeToCone(
+        project: Project,
+        repoRoot: Path,
+        selectedDirs: Set<String>,
+        onProgressLine: (String) -> Unit = {},
+    ): String {
+        return enableSparseCheckout(project, repoRoot, selectedDirs, onProgressLine)
     }
 
     fun resolveSparseCheckoutFile(project: Project, repoRoot: Path): Path? {
@@ -323,25 +333,34 @@ class GitSparseCheckoutService {
         repoRoot: Path,
         dirs: Set<String>,
         remoteUrl: String?,
+        onProgressLine: (String) -> Unit = {},
     ): String {
         val sorted = dirs.map(DirectoryTree::normalizePath).filter { it.isNotEmpty() }.sorted()
         if (sorted.isEmpty()) return ""
-        val handler = GitLineHandler(project, repoRoot.toFile(), GitSparseCommands.SPARSE_CHECKOUT)
-        if (!remoteUrl.isNullOrBlank()) handler.setUrl(remoteUrl)
-        handler.addParameters("add", "--stdin")
-        handler.setInputProcessor { out: OutputStream ->
-            val payload = sorted.joinToString(separator = "\n", postfix = "\n")
-            out.write(payload.toByteArray(StandardCharsets.UTF_8))
-            out.flush()
+
+        val stderrCombined = StringBuilder()
+        for (chunk in sorted.chunked(CLI_BATCH_SIZE)) {
+            val handler = GitLineHandler(project, repoRoot.toFile(), GitSparseCommands.SPARSE_CHECKOUT)
+            if (!remoteUrl.isNullOrBlank()) handler.setUrl(remoteUrl)
+            handler.addParameters("add")
+            handler.endOptions()
+            handler.addParameters(chunk)
+            handler.addLineListener { line, _ ->
+                if (line.isNotBlank()) onProgressLine(line.trim())
+            }
+            val result = Git.getInstance().runCommand(handler)
+            if (!result.success()) {
+                throw SparseCheckoutException(
+                    message = "Failed to add folders to sparse-checkout: ${result.errorOutputAsJoinedString}",
+                    stderr = result.errorOutputAsJoinedString,
+                )
+            }
+            if (result.errorOutputAsJoinedString.isNotBlank()) {
+                if (stderrCombined.isNotEmpty()) stderrCombined.append('\n')
+                stderrCombined.append(result.errorOutputAsJoinedString)
+            }
         }
-        val result = Git.getInstance().runCommand(handler)
-        if (!result.success()) {
-            throw SparseCheckoutException(
-                message = "Failed to add folders to sparse-checkout: ${result.errorOutputAsJoinedString}",
-                stderr = result.errorOutputAsJoinedString,
-            )
-        }
-        return result.errorOutputAsJoinedString
+        return stderrCombined.toString()
     }
 
     private fun runSparseSet(
@@ -349,18 +368,21 @@ class GitSparseCheckoutService {
         repoRoot: Path,
         dirs: Set<String>,
         remoteUrl: String?,
+        onProgressLine: (String) -> Unit = {},
     ): String {
         val sorted = dirs.map(DirectoryTree::normalizePath).filter { it.isNotEmpty() }.sorted()
+        val chunks = if (sorted.isEmpty()) listOf(emptyList()) else sorted.chunked(CLI_BATCH_SIZE)
+
+        val firstChunk = chunks.first()
         val handler = GitLineHandler(project, repoRoot.toFile(), GitSparseCommands.SPARSE_CHECKOUT)
         if (!remoteUrl.isNullOrBlank()) handler.setUrl(remoteUrl)
         handler.addParameters("set", "--cone")
-        if (sorted.isNotEmpty()) {
-            handler.addParameters("--stdin")
-            handler.setInputProcessor { out: OutputStream ->
-                val payload = sorted.joinToString(separator = "\n", postfix = "\n")
-                out.write(payload.toByteArray(StandardCharsets.UTF_8))
-                out.flush()
-            }
+        if (firstChunk.isNotEmpty()) {
+            handler.endOptions()
+            handler.addParameters(firstChunk)
+        }
+        handler.addLineListener { line, _ ->
+            if (line.isNotBlank()) onProgressLine(line.trim())
         }
         val result = Git.getInstance().runCommand(handler)
         if (!result.success()) {
@@ -369,7 +391,17 @@ class GitSparseCheckoutService {
                 stderr = result.errorOutputAsJoinedString,
             )
         }
-        return result.errorOutputAsJoinedString
+
+        val stderrCombined = StringBuilder(result.errorOutputAsJoinedString)
+        if (chunks.size > 1) {
+            val remaining = chunks.drop(1).flatten().toSet()
+            val extraStderr = runSparseAdd(project, repoRoot, remaining, remoteUrl, onProgressLine)
+            if (extraStderr.isNotBlank()) {
+                if (stderrCombined.isNotEmpty()) stderrCombined.append('\n')
+                stderrCombined.append(extraStderr)
+            }
+        }
+        return stderrCombined.toString()
     }
 
     private fun loadDirectoryTree(

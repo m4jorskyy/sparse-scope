@@ -385,12 +385,14 @@ class SparseCheckoutToolWindowPanel(
         val snapshot = currentSnapshot ?: return
         if (snapshot.mode != SparseRepoMode.CONE) return
 
-        object : Task.Backgroundable(project, "Adding '$directory' to Sparse Checkout", false) {
+        object : Task.Backgroundable(project, "Adding '$directory' to Sparse Checkout", true) {
             override fun run(indicator: ProgressIndicator) {
                 indicator.isIndeterminate = true
                 indicator.text = "Running git sparse-checkout add $directory..."
                 try {
-                    gitService.addSingleDirectory(project, repoRoot, directory)
+                    gitService.addSingleDirectory(project, repoRoot, directory) { line ->
+                        indicator.text2 = line
+                    }
                     projectService.refreshAfterSparseCheckout(repoRoot)
                     projectService.notifyInfo(
                         "Sparse Checkout Updated",
@@ -415,8 +417,10 @@ class SparseCheckoutToolWindowPanel(
             repoRoot = repoRoot,
             removedDirs = diff.removedPaths,
             taskTitle = "Updating Sparse Checkout",
-        ) {
-            val stderr = gitService.applySelection(project, repoRoot, diff)
+        ) { indicator ->
+            val stderr = gitService.applySelection(project, repoRoot, diff) { line ->
+                indicator.text2 = line
+            }
             projectService.refreshAfterSparseCheckout(repoRoot)
             notifyPostApplyResult(repoRoot, diff.addedPaths, diff.removedPaths, stderr)
         }
@@ -444,8 +448,10 @@ class SparseCheckoutToolWindowPanel(
             repoRoot = repoRoot,
             removedDirs = diff.removedPaths,
             taskTitle = "Enabling Sparse Checkout",
-        ) {
-            val stderr = gitService.enableSparseCheckout(project, repoRoot, selected)
+        ) { indicator ->
+            val stderr = gitService.enableSparseCheckout(project, repoRoot, selected) { line ->
+                indicator.text2 = line
+            }
             projectService.refreshAfterSparseCheckout(repoRoot)
             notifyPostApplyResult(repoRoot, selected, diff.removedPaths, stderr)
         }
@@ -473,8 +479,10 @@ class SparseCheckoutToolWindowPanel(
             repoRoot = repoRoot,
             removedDirs = diff.removedPaths,
             taskTitle = "Converting Sparse Checkout to Cone Mode",
-        ) {
-            val stderr = gitService.convertNonConeToCone(project, repoRoot, selected)
+        ) { indicator ->
+            val stderr = gitService.convertNonConeToCone(project, repoRoot, selected) { line ->
+                indicator.text2 = line
+            }
             projectService.refreshAfterSparseCheckout(repoRoot)
             notifyPostApplyResult(repoRoot, selected, diff.removedPaths, stderr)
         }
@@ -497,7 +505,7 @@ class SparseCheckoutToolWindowPanel(
         repoRoot: Path,
         removedDirs: Set<String>,
         taskTitle: String,
-        action: () -> Unit,
+        action: (ProgressIndicator) -> Unit,
     ) {
         if (removedDirs.isEmpty()) {
             executeBackgroundSparseTask(taskTitle, action)
@@ -529,12 +537,12 @@ class SparseCheckoutToolWindowPanel(
         }.queue()
     }
 
-    private fun executeBackgroundSparseTask(title: String, action: () -> Unit) {
-        object : Task.Backgroundable(project, title, false) {
+    private fun executeBackgroundSparseTask(title: String, action: (ProgressIndicator) -> Unit) {
+        object : Task.Backgroundable(project, title, true) {
             override fun run(indicator: ProgressIndicator) {
                 indicator.isIndeterminate = true
                 try {
-                    action()
+                    action(indicator)
                 } catch (e: Exception) {
                     projectService.notifyError("Sparse Checkout Failed", e.message ?: "Operation failed.")
                 }

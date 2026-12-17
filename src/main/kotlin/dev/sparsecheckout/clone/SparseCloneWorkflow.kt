@@ -130,7 +130,7 @@ object SparseCloneWorkflow {
         val gitService = GitSparseCheckoutService.getInstance()
         val targetDir = options.targetDirectory
 
-        object : Task.Backgroundable(project, "Checking Out Sparse Folders for '${options.directoryName}'", false) {
+        object : Task.Backgroundable(project, "Checking Out Sparse Folders for '${options.directoryName}'", true) {
             override fun run(indicator: ProgressIndicator) {
                 indicator.isIndeterminate = true
                 indicator.text = "Configuring sparse-checkout (--cone) and materializing files..."
@@ -140,7 +140,9 @@ object SparseCloneWorkflow {
                         repoRoot = targetDir,
                         selectedDirs = selectedDirs,
                         remoteUrl = options.repositoryUrl,
-                    )
+                    ) { line ->
+                        indicator.text2 = line
+                    }
                 } catch (e: Exception) {
                     notify(
                         project = project,
