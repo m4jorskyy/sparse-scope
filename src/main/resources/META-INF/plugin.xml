@@ -41,5 +41,16 @@
             <add-to-group group-id="WelcomeScreen.QuickStart" anchor="after" relative-to-action="Vcs.VcsClone"/>
             <add-to-group group-id="Git.MainMenu" anchor="after" relative-to-action="Git.Clone"/>
         </action>
+
+        <action
+                id="dev.sparsecheckout.ui.AddToSparseCheckoutAction"
+                class="dev.sparsecheckout.ui.AddToSparseCheckoutAction"
+                text="Add to Sparse Checkout"
+                description="Add selected folder(s) to Git sparse-checkout (--cone mode)"
+                icon="/icons/sparseCheckout.svg">
+            <add-to-group group-id="ProjectViewPopupMenu" anchor="after" relative-to-action="VersionControlsGroup"/>
+            <add-to-group group-id="ChangesViewPopupMenu" anchor="after" relative-to-action="ChangesView.AddUnversioned"/>
+            <add-to-group group-id="Git.ContextMenu" anchor="after" relative-to-action="Git.FileActions"/>
+        </action>
     </actions>
 </idea-plugin>

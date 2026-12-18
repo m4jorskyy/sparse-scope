@@ -7,18 +7,25 @@ import com.intellij.openapi.application.ApplicationManager
 import com.intellij.openapi.components.Service
 import com.intellij.openapi.components.service
 import com.intellij.openapi.project.Project
+import com.intellij.openapi.vcs.changes.VcsDirtyScopeManager
 import com.intellij.openapi.vfs.VfsUtil
+import com.intellij.openapi.vfs.VfsUtilCore
 import com.intellij.openapi.vfs.VirtualFile
 import com.intellij.openapi.vfs.VirtualFileManager
 import com.intellij.openapi.vfs.newvfs.BulkFileListener
 import com.intellij.openapi.vfs.newvfs.events.VFileEvent
 import com.intellij.util.Alarm
 import dev.sparsecheckout.model.ConeSelectionEngine
+import dev.sparsecheckout.model.ConeSelectionState
+import dev.sparsecheckout.model.DirectoryTree
+import dev.sparsecheckout.model.QuickSparseState
+import dev.sparsecheckout.model.SparseRepoMode
 import git4idea.repo.GitRepository
 import git4idea.repo.GitRepositoryChangeListener
 import git4idea.repo.GitRepositoryManager
 import java.nio.file.Files
 import java.nio.file.Path
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
 
 /**
@@ -39,13 +46,16 @@ class SparseCheckoutProjectService(private val project: Project) : Disposable {
 
     private val listeners = CopyOnWriteArrayList<() -> Unit>()
     private val debounceAlarm = Alarm(Alarm.ThreadToUse.POOLED_THREAD, this)
+    private val quickStateCache = ConcurrentHashMap<Path, QuickSparseState>()
+    private val refreshingQuickState = ConcurrentHashMap.newKeySet<Path>()
 
     init {
         val connection = project.messageBus.connect(this)
 
         connection.subscribe(
             GitRepository.GIT_REPO_CHANGE,
-            GitRepositoryChangeListener {
+            GitRepositoryChangeListener { repository ->
+                quickStateCache.remove(repository.root.toNioPath())
                 scheduleNotifyListeners()
             }
         )
@@ -58,9 +68,11 @@ class SparseCheckoutProjectService(private val project: Project) : Disposable {
                         val p = event.path.replace('\\', '/')
                         p.endsWith("/info/sparse-checkout") ||
                             p.endsWith("/.git/config") ||
+                            p.endsWith("/config.worktree") ||
                             p.endsWith("/.git/HEAD")
                     }
                     if (relevant) {
+                        quickStateCache.clear()
                         scheduleNotifyListeners()
                     }
                 }
@@ -78,6 +90,71 @@ class SparseCheckoutProjectService(private val project: Project) : Disposable {
     fun getGitRepositories(): List<GitRepository> {
         return GitRepositoryManager.getInstance(project).repositories
             .sortedBy { it.root.path }
+    }
+
+    /**
+     * Resolves the innermost enclosing [GitRepository] and normalized relative path for [file].
+     * Returns `null` if [file] is outside all Git repositories, is a repository root itself,
+     * or lies inside `.git` metadata.
+     */
+    fun findEnclosingRepository(file: VirtualFile): Pair<GitRepository, String>? {
+        var bestRepo: GitRepository? = null
+        var bestRelPath: String? = null
+        var bestRootLen = -1
+
+        for (repo in GitRepositoryManager.getInstance(project).repositories) {
+            val rel = VfsUtilCore.getRelativePath(file, repo.root, '/') ?: continue
+            val rootLen = repo.root.path.length
+            if (rootLen > bestRootLen) {
+                bestRepo = repo
+                bestRelPath = rel
+                bestRootLen = rootLen
+            }
+        }
+
+        val repo = bestRepo ?: return null
+        val normalized = DirectoryTree.normalizePath(bestRelPath.orEmpty())
+        if (normalized.isEmpty() || normalized == ".git" || normalized.startsWith(".git/")) {
+            return null
+        }
+        return repo to normalized
+    }
+
+    /**
+     * Returns the fast sparse-checkout state for [repoRoot] without spawning a subprocess on the
+     * caller thread. Uses the cached authoritative state when available, falling back to a direct
+     * sub-millisecond disk probe while triggering an asynchronous authoritative refresh.
+     */
+    fun getQuickSparseState(repoRoot: Path): QuickSparseState {
+        quickStateCache[repoRoot]?.let { return it }
+
+        val diskState = GitOutputParsers.readDiskSparseState(repoRoot) ?: QuickSparseState.DISABLED
+        if (diskState.mode != SparseRepoMode.DISABLED) {
+            scheduleQuickStateRefresh(repoRoot)
+        }
+        return diskState
+    }
+
+    fun updateCachedState(repoRoot: Path, mode: SparseRepoMode, activeConePaths: Set<String>) {
+        quickStateCache[repoRoot] = QuickSparseState(
+            mode = mode,
+            activeCone = if (mode == SparseRepoMode.CONE) ConeSelectionState.fromRoots(activeConePaths) else ConeSelectionState.EMPTY,
+        )
+    }
+
+    private fun scheduleQuickStateRefresh(repoRoot: Path) {
+        if (!refreshingQuickState.add(repoRoot)) return
+        ApplicationManager.getApplication().executeOnPooledThread {
+            try {
+                if (project.isDisposed) return@executeOnPooledThread
+                val live = GitSparseCheckoutService.getInstance().readQuickSparseState(project, repoRoot)
+                quickStateCache[repoRoot] = live
+            } catch (_: Exception) {
+                // Keep disk fallback if git invocation fails transiently.
+            } finally {
+                refreshingQuickState.remove(repoRoot)
+            }
+        }
     }
 
     fun refreshAfterSparseCheckout(
@@ -113,12 +190,14 @@ class SparseCheckoutProjectService(private val project: Project) : Disposable {
             val vf: VirtualFile? = vfm.refreshAndFindFileByNioPath(repoRoot)
             if (vf != null) {
                 VfsUtil.markDirtyAndRefresh(true, true, true, vf)
+                VcsDirtyScopeManager.getInstance(project).dirDirtyRecursively(vf)
             }
             return
         }
 
         val recursiveTargets = LinkedHashSet<VirtualFile>()
         val shallowTargets = LinkedHashSet<VirtualFile>()
+        val vcsDirtyTargets = LinkedHashSet<VirtualFile>()
         vfm.findFileByNioPath(repoRoot)?.let { shallowTargets.add(it) }
 
         for (rel in added) {
@@ -126,13 +205,17 @@ class SparseCheckoutProjectService(private val project: Project) : Disposable {
             val targetVf = vfm.refreshAndFindFileByNioPath(abs)
             if (targetVf != null) {
                 recursiveTargets.add(targetVf)
+                vcsDirtyTargets.add(targetVf)
             }
             abs.parent?.let { vfm.findFileByNioPath(it) }?.let { shallowTargets.add(it) }
         }
 
         for (rel in removed) {
             val abs = repoRoot.resolve(rel)
-            vfm.findFileByNioPath(abs)?.let { recursiveTargets.add(it) }
+            vfm.findFileByNioPath(abs)?.let {
+                recursiveTargets.add(it)
+                vcsDirtyTargets.add(it)
+            }
             var parent = abs.parent
             while (parent != null && parent.startsWith(repoRoot) && parent != repoRoot) {
                 vfm.findFileByNioPath(parent)?.let { shallowTargets.add(it) }
@@ -146,6 +229,12 @@ class SparseCheckoutProjectService(private val project: Project) : Disposable {
         }
         if (recursiveTargets.isNotEmpty()) {
             VfsUtil.markDirtyAndRefresh(true, true, true, *recursiveTargets.toTypedArray())
+        }
+        if (vcsDirtyTargets.isNotEmpty()) {
+            val dirtyScopeManager = VcsDirtyScopeManager.getInstance(project)
+            for (vf in vcsDirtyTargets) {
+                dirtyScopeManager.dirDirtyRecursively(vf)
+            }
         }
     }
 
@@ -185,5 +274,6 @@ class SparseCheckoutProjectService(private val project: Project) : Disposable {
 
     override fun dispose() {
         listeners.clear()
+        quickStateCache.clear()
     }
 }

@@ -106,4 +106,73 @@ class GitOutputParsersTest {
         assertTrue(multiChunks.size > 1)
         assertEquals(paths, multiChunks.flatten())
     }
+
+    @Test
+    fun `parseConeSparseCheckoutFile extracts active cone roots and detects non-cone patterns`() {
+        // Root-only cone
+        assertEquals(emptySet<String>(), GitOutputParsers.parseConeSparseCheckoutFile(listOf("/*", "!/*/")))
+
+        // Nested paths with parent exclusions, spaces, and # prefix
+        val coneLines = listOf(
+            "/*",
+            "!/*/",
+            "/services/",
+            "!/services/*/",
+            "/services/auth/",
+            "/services/new-local/",
+            "/my folder/",
+            "/#hashdir/",
+        )
+        assertEquals(
+            setOf("services/auth", "services/new-local", "my folder", "#hashdir"),
+            GitOutputParsers.parseConeSparseCheckoutFile(coneLines),
+        )
+
+        // Non-cone wildcard or file patterns return null
+        assertNull(GitOutputParsers.parseConeSparseCheckoutFile(listOf("/*", "!/*/", "*.md")))
+        assertNull(GitOutputParsers.parseConeSparseCheckoutFile(listOf("/services/auth/App.kt")))
+        assertNull(GitOutputParsers.parseConeSparseCheckoutFile(listOf("/services/")))
+    }
+
+    @Test
+    fun `parseGitConfigCoreSparse parses core flags and ignores other sections or comments`() {
+        val cfg = """
+            [core]
+                bare = false
+                sparseCheckout = true # enabled
+                sparseCheckoutCone = false ; comment
+                sparseCheckoutCone = true
+            [core "subsection"]
+                sparseCheckout = false
+            [remote "origin"]
+                url = https://example.com/repo.git
+        """.trimIndent()
+
+        val parsed = GitOutputParsers.parseGitConfigCoreSparse(cfg)
+        assertEquals(true, parsed.sparseCheckout)
+        assertEquals(true, parsed.sparseCheckoutCone)
+
+        val disabled = GitOutputParsers.parseGitConfigCoreSparse("[core]\n\tsparseCheckout = false\n")
+        assertEquals(false, disabled.sparseCheckout)
+        assertNull(disabled.sparseCheckoutCone)
+    }
+
+    @Test
+    fun `extractWarningLines keeps genuine git warnings and ignores normal paths`() {
+        val stderr = """
+            Updating files: 100% (42/42), done.
+            create mode 100644 docs/warning:example/readme.md
+            warning: The following paths are not up to date and were left despite sparse patterns:
+            remote: warning: something minor
+            warning: The following paths are not up to date and were left despite sparse patterns:
+        """.trimIndent()
+
+        assertEquals(
+            listOf(
+                "warning: The following paths are not up to date and were left despite sparse patterns:",
+                "remote: warning: something minor",
+            ),
+            GitOutputParsers.extractWarningLines(stderr),
+        )
+    }
 }

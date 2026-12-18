@@ -1,8 +1,10 @@
 package dev.sparsecheckout.git
 
+import dev.sparsecheckout.model.CheckState
 import dev.sparsecheckout.model.ConeSelectionEngine
 import dev.sparsecheckout.model.ConeSelectionState
 import dev.sparsecheckout.model.DirectoryTree
+import dev.sparsecheckout.model.SparseRepoMode
 import org.junit.jupiter.api.Assertions.*
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.io.TempDir
@@ -118,6 +120,76 @@ class RealGitSparseCheckoutIntegrationTest {
         assertTrue(Files.exists(cloneDir.resolve("services/auth/local-keep.txt")))
         val finalActive = GitOutputParsers.parseSparseCheckoutList(git(cloneDir, "sparse-checkout", "list").lines())
         assertEquals(setOf("services", "libs/shared utils"), finalActive)
+    }
+
+    @Test
+    fun `disk sparse-state probe and adding locally created folders work with real git and worktrees`(
+        @TempDir tempDir: Path,
+    ) {
+        val origin = tempDir.resolve("origin")
+        Files.createDirectories(origin)
+
+        git(origin, "init")
+        git(origin, "config", "user.email", "test@example.com")
+        git(origin, "config", "user.name", "Test User")
+        writeFile(origin.resolve("README.md"), "# Monorepo")
+        writeFile(origin.resolve("services/auth/Auth.kt"), "class Auth")
+        writeFile(origin.resolve("services/billing/Billing.kt"), "class Billing")
+        git(origin, "add", ".")
+        git(origin, "commit", "-m", "initial")
+
+        val work = tempDir.resolve("work")
+        git(tempDir, "clone", "--no-checkout", "--sparse", "--", origin.toString(), work.fileName.toString())
+        git(work, "sparse-checkout", "init", "--cone")
+        git(work, "sparse-checkout", "set", "--cone", "--", "services/auth")
+        git(work, "checkout")
+
+        // Disk probe detects cone mode and config.worktree without spawning git
+        val initialState = GitOutputParsers.readDiskSparseState(work)
+        assertNotNull(initialState)
+        assertEquals(SparseRepoMode.CONE, initialState!!.mode)
+        assertEquals(setOf("services/auth"), initialState.activeCone.selectedRoots)
+        assertEquals(CheckState.CHECKED, initialState.activeCone.checkStateOf("services/auth"))
+        assertEquals(CheckState.INDETERMINATE, initialState.activeCone.checkStateOf("services"))
+        assertEquals(CheckState.UNCHECKED, initialState.activeCone.checkStateOf("local-new-folder"))
+        assertEquals(CheckState.UNCHECKED, initialState.activeCone.checkStateOf("services/local-child"))
+
+        // Create new local folders outside the cone and add them via `git sparse-checkout add`
+        writeFile(work.resolve("local-new-folder/hello.txt"), "hello")
+        writeFile(work.resolve("services/local-child/child.txt"), "child")
+        git(work, "sparse-checkout", "add", "--", "local-new-folder", "services/local-child")
+
+        val afterAdd = GitOutputParsers.readDiskSparseState(work)
+        assertNotNull(afterAdd)
+        assertEquals(SparseRepoMode.CONE, afterAdd!!.mode)
+        assertEquals(
+            setOf("local-new-folder", "services/auth", "services/local-child"),
+            afterAdd.activeCone.selectedRoots,
+        )
+        assertTrue(afterAdd.activeCone.isChecked("local-new-folder"))
+        assertTrue(afterAdd.activeCone.isChecked("local-new-folder/sub"))
+        assertTrue(afterAdd.activeCone.isChecked("services/local-child"))
+
+        // Staging files inside newly added local folders succeeds without --sparse
+        git(work, "add", "local-new-folder/hello.txt", "services/local-child/child.txt")
+
+        // Secondary git worktree with its own .git file and commondir
+        val wtDir = tempDir.resolve("worktree-2")
+        git(work, "worktree", "add", "--no-checkout", "-b", "wt-branch", wtDir.toString())
+        git(wtDir, "sparse-checkout", "init", "--cone")
+        git(wtDir, "sparse-checkout", "set", "--cone", "--", "services/billing")
+        git(wtDir, "checkout")
+
+        val wtState = GitOutputParsers.readDiskSparseState(wtDir)
+        assertNotNull(wtState)
+        assertEquals(SparseRepoMode.CONE, wtState!!.mode)
+        assertEquals(setOf("services/billing"), wtState.activeCone.selectedRoots)
+
+        // Disabling sparse-checkout leaves info/sparse-checkout on disk, but probe must report DISABLED
+        git(work, "sparse-checkout", "disable")
+        val disabledState = GitOutputParsers.readDiskSparseState(work)
+        assertNotNull(disabledState)
+        assertEquals(SparseRepoMode.DISABLED, disabledState!!.mode)
     }
 
     private fun writeFile(path: Path, content: String) {

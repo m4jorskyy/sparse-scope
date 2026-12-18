@@ -3,6 +3,7 @@ package dev.sparsecheckout.ui
 import com.intellij.icons.AllIcons
 import com.intellij.openapi.Disposable
 import com.intellij.openapi.application.ApplicationManager
+import com.intellij.openapi.diagnostic.logger
 import com.intellij.openapi.fileEditor.FileEditorManager
 import com.intellij.openapi.progress.ProgressIndicator
 import com.intellij.openapi.progress.Task
@@ -16,6 +17,7 @@ import com.intellij.util.ui.AsyncProcessIcon
 import com.intellij.util.ui.JBUI
 import com.intellij.util.ui.UIUtil
 import dev.sparsecheckout.clone.SparseCloneWorkflow
+import dev.sparsecheckout.git.GitOutputParsers
 import dev.sparsecheckout.git.GitSparseCheckoutService
 import dev.sparsecheckout.git.SparseCheckoutProjectService
 import dev.sparsecheckout.model.*
@@ -25,6 +27,8 @@ import java.nio.file.Files
 import java.nio.file.Path
 import java.util.concurrent.atomic.AtomicLong
 import javax.swing.*
+
+private val LOG = logger<SparseCheckoutToolWindowPanel>()
 
 /**
  * Main Tool Window panel for browsing excluded folders, searching via Ctrl+F,
@@ -381,6 +385,7 @@ class SparseCheckoutToolWindowPanel(
     }
 
     private fun applySnapshot(snapshot: SparseRepoSnapshot, previousPending: Set<String>?) {
+        projectService.updateCachedState(snapshot.repoRoot, snapshot.mode, snapshot.activeConePaths)
         val previous = currentSnapshot
         val unchanged = isSameSnapshotState(previous, snapshot) && currentCard == cardForMode(snapshot.mode)
         if (unchanged && (previousPending != null || !treePanel.getCurrentDiff().hasChanges)) {
@@ -423,6 +428,7 @@ class SparseCheckoutToolWindowPanel(
 
     private fun applyUpdatedActivePaths(repoRoot: Path, updatedActivePaths: Set<String>) {
         val normalized = ConeSelectionEngine.normalize(updatedActivePaths)
+        projectService.updateCachedState(repoRoot, SparseRepoMode.CONE, normalized)
         ApplicationManager.getApplication().invokeLater {
             if (project.isDisposed || currentRepoRoot != repoRoot) return@invokeLater
             val existing = currentSnapshot ?: return@invokeLater
@@ -486,7 +492,7 @@ class SparseCheckoutToolWindowPanel(
                 indicator.isIndeterminate = true
                 indicator.text = "Running git sparse-checkout add $directory..."
                 try {
-                    gitService.addSingleDirectory(project, repoRoot, directory) { line ->
+                    val stderr = gitService.addSingleDirectory(project, repoRoot, directory) { line ->
                         indicator.text2 = line
                     }
                     val updatedActive = gitService.listSparseCheckoutDirectories(project, repoRoot)
@@ -496,10 +502,16 @@ class SparseCheckoutToolWindowPanel(
                         addedPaths = listOf(directory),
                         notifyListeners = false,
                     )
-                    projectService.notifyInfo(
-                        "Sparse Checkout Updated",
-                        "Added '$directory' to sparse-checkout set.",
-                    )
+                    val warnings = GitOutputParsers.extractWarningLines(stderr)
+                    val summary = "Added '$directory' to sparse-checkout set."
+                    if (warnings.isNotEmpty()) {
+                        LOG.warn("git sparse-checkout add '$directory' reported warnings: ${warnings.joinToString(" | ")}")
+                        val preview = warnings.take(3).joinToString("\n")
+                        val more = if (warnings.size > 3) "\n(+${warnings.size - 3} more warnings — see idea.log)" else ""
+                        projectService.notifyWarning("Sparse Checkout Updated with Warnings", "$summary\n$preview$more")
+                    } else {
+                        projectService.notifyInfo("Sparse Checkout Updated", summary)
+                    }
                 } catch (e: Exception) {
                     projectService.notifyError(
                         "Sparse Checkout Failed",
@@ -706,10 +718,24 @@ class SparseCheckoutToolWindowPanel(
             }
         }.trim()
 
-        if (lingeringDirs.isNotEmpty() || stderr.contains("warning:", ignoreCase = true)) {
+        val warningLines = GitOutputParsers.extractWarningLines(stderr)
+        if (lingeringDirs.isNotEmpty() || warningLines.isNotEmpty()) {
+            if (warningLines.isNotEmpty()) {
+                LOG.warn("git sparse-checkout reported warnings: ${warningLines.joinToString(" | ")}")
+            }
+            val body = buildString {
+                if (summary.isNotEmpty()) append(summary)
+                if (warningLines.isNotEmpty()) {
+                    if (isNotEmpty()) append("\n")
+                    append(warningLines.take(3).joinToString("\n"))
+                    if (warningLines.size > 3) {
+                        append("\n(+${warningLines.size - 3} more warnings — see idea.log)")
+                    }
+                }
+            }.ifEmpty { stderr }
             projectService.notifyWarning(
                 "Sparse Checkout Updated with Warnings",
-                summary.ifEmpty { stderr },
+                body,
             )
         } else {
             projectService.notifyInfo(

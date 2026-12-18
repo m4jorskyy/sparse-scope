@@ -268,11 +268,35 @@ class GitSparseCheckoutService {
         repoRoot: Path,
         directory: String,
         onProgressLine: (String) -> Unit = {},
-    ) {
-        val normalized = DirectoryTree.normalizePath(directory)
-        if (normalized.isEmpty()) return
+    ): String {
+        return addDirectories(project, repoRoot, listOf(directory), onProgressLine)
+    }
+
+    fun addDirectories(
+        project: Project,
+        repoRoot: Path,
+        directories: Collection<String>,
+        onProgressLine: (String) -> Unit = {},
+    ): String {
+        val canonical = ConeSelectionEngine.normalize(directories.toSet())
+        if (canonical.isEmpty()) return ""
         val remoteUrl = resolvePromisorRemoteUrl(project, repoRoot)
-        runSparseAdd(project, repoRoot, setOf(normalized), remoteUrl, onProgressLine)
+        return runSparseAdd(project, repoRoot, canonical, remoteUrl, onProgressLine)
+    }
+
+    /**
+     * Authoritative, lightweight sparse-checkout status check (config + active cone list only;
+     * never runs `git ls-tree`).
+     */
+    fun readQuickSparseState(project: Project, repoRoot: Path): QuickSparseState {
+        val config = readRepoSparseConfig(project, repoRoot)
+        if (!config.sparseCheckout) return QuickSparseState.DISABLED
+        if (!config.sparseCheckoutCone) return QuickSparseState.NON_CONE
+        val activePaths = listSparseCheckoutDirectories(project, repoRoot)
+        return QuickSparseState(
+            mode = SparseRepoMode.CONE,
+            activeCone = ConeSelectionState.fromRoots(activePaths),
+        )
     }
 
     fun applySelection(
@@ -567,13 +591,7 @@ class GitSparseCheckoutService {
         )
     }
 
-    private fun parseGitBool(raw: String?): Boolean? {
-        return when (raw?.trim()?.lowercase()) {
-            "true", "yes", "on", "1" -> true
-            "false", "no", "off", "0" -> false
-            else -> null
-        }
-    }
+    private fun parseGitBool(raw: String?): Boolean? = GitOutputParsers.parseGitBool(raw)
 
     /**
      * Bridges the IntelliJ 2024.3 (`File`) and 2025+/2026+ (`Path`) `GitBinaryHandler` constructors

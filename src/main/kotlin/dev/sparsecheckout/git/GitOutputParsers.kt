@@ -1,15 +1,30 @@
 package dev.sparsecheckout.git
 
+import dev.sparsecheckout.model.ConeSelectionEngine
+import dev.sparsecheckout.model.ConeSelectionState
 import dev.sparsecheckout.model.DirectoryTree
 import dev.sparsecheckout.model.DirtyFileEntry
 import dev.sparsecheckout.model.DirtyRemovalCheck
+import dev.sparsecheckout.model.QuickSparseState
+import dev.sparsecheckout.model.SparseRepoMode
 import java.nio.charset.StandardCharsets
+import java.nio.file.Files
+import java.nio.file.Path
 
 /**
  * Pure parsers for Git command outputs (NUL-delimited ls-tree, sparse-checkout list,
- * porcelain status, ls-remote branches, and partial-clone fallback detection).
+ * porcelain status, ls-remote branches, partial-clone fallback detection, and
+ * fast disk-level cone state probes).
  */
 object GitOutputParsers {
+
+    data class GitConfigCoreSparse(
+        val sparseCheckout: Boolean? = null,
+        val sparseCheckoutCone: Boolean? = null,
+    )
+
+    private val CORE_SECTION_REGEX = Regex("""^\[core]\s*(?:[#;].*)?$""", RegexOption.IGNORE_CASE)
+    private val WARNING_LINE_REGEX = Regex("""^(?:remote:\s*)?warning:\s*.*""", RegexOption.IGNORE_CASE)
 
     fun parseLsTreeNullSeparated(rawBytes: ByteArray): List<String> {
         if (rawBytes.isEmpty()) return emptyList()
@@ -145,5 +160,240 @@ object GitOutputParsers {
             chunks.add(current)
         }
         return chunks
+    }
+
+    fun parseGitBool(raw: String?): Boolean? {
+        return when (raw?.trim()?.lowercase()) {
+            "true", "yes", "on", "1" -> true
+            "false", "no", "off", "0" -> false
+            else -> null
+        }
+    }
+
+    /**
+     * Parses `.git/info/sparse-checkout` directly when in `--cone` mode.
+     * Returns the canonical set of active cone roots, or `null` if non-cone patterns are detected.
+     */
+    fun parseConeSparseCheckoutFile(lines: List<String>): Set<String>? {
+        val includedDirs = LinkedHashSet<String>()
+        val excludedChildrenParents = HashSet<String>()
+        var hasRootCatchAll = false
+        var hasRootDirExclusion = false
+
+        for (rawLine in lines) {
+            val line = rawLine.trimEnd('\r')
+            if (line.isBlank() || line.startsWith("#")) continue
+            if (line == "/*") {
+                hasRootCatchAll = true
+                continue
+            }
+            if (line == "!/*/") {
+                hasRootDirExclusion = true
+                continue
+            }
+
+            if (line.startsWith("!/") && line.endsWith("/*/")) {
+                val rawInner = line.substring(2, line.length - 3)
+                val unescaped = unescapeConePath(rawInner) ?: return null
+                val normalized = DirectoryTree.normalizePath(unescaped)
+                if (normalized.isEmpty()) return null
+                excludedChildrenParents.add(normalized)
+            } else if (line.startsWith("/") && line.endsWith("/") && line.length > 2) {
+                val rawInner = line.substring(1, line.length - 1)
+                val unescaped = unescapeConePath(rawInner) ?: return null
+                val normalized = DirectoryTree.normalizePath(unescaped)
+                if (normalized.isEmpty()) return null
+                includedDirs.add(normalized)
+            } else {
+                // Any pattern outside cone directory syntax indicates non-cone mode.
+                return null
+            }
+        }
+
+        if (!hasRootCatchAll && !hasRootDirExclusion && (includedDirs.isNotEmpty() || excludedChildrenParents.isNotEmpty())) {
+            return null
+        }
+
+        val activeRoots = includedDirs.filterTo(LinkedHashSet()) { it !in excludedChildrenParents }
+        return ConeSelectionEngine.normalize(activeRoots)
+    }
+
+    /**
+     * Parses `[core]` sparse-checkout flags from a Git config file (`.git/config` or `config.worktree`).
+     */
+    fun parseGitConfigCoreSparse(configContent: String): GitConfigCoreSparse {
+        var inCoreSection = false
+        var sparseCheckout: Boolean? = null
+        var sparseCheckoutCone: Boolean? = null
+
+        for (rawLine in configContent.lineSequence()) {
+            val line = rawLine.trim()
+            if (line.isEmpty() || line.startsWith("#") || line.startsWith(";")) continue
+            if (line.startsWith("[")) {
+                inCoreSection = CORE_SECTION_REGEX.matches(line)
+                continue
+            }
+            if (!inCoreSection) continue
+
+            val eqIdx = line.indexOf('=')
+            val key: String
+            val rawValue: String
+            if (eqIdx < 0) {
+                key = stripConfigComment(line).trim().lowercase()
+                rawValue = "true"
+            } else {
+                key = line.substring(0, eqIdx).trim().lowercase()
+                rawValue = stripConfigComment(line.substring(eqIdx + 1)).trim().removeSurrounding("\"")
+            }
+
+            when (key) {
+                "sparsecheckout" -> sparseCheckout = parseGitBool(rawValue)
+                "sparsecheckoutcone" -> sparseCheckoutCone = parseGitBool(rawValue)
+            }
+        }
+
+        return GitConfigCoreSparse(
+            sparseCheckout = sparseCheckout,
+            sparseCheckoutCone = sparseCheckoutCone,
+        )
+    }
+
+    /**
+     * Resolves `(gitDir, commonGitDir)` for standard repositories, worktrees, and submodules
+     * without spawning any external `git` subprocess.
+     */
+    fun resolveGitDirs(repoRoot: Path): Pair<Path, Path>? {
+        val dotGit = repoRoot.resolve(".git")
+        if (Files.isDirectory(dotGit)) {
+            return dotGit to dotGit
+        }
+        if (Files.isRegularFile(dotGit)) {
+            val firstLine = runCatching {
+                Files.readAllLines(dotGit, StandardCharsets.UTF_8).firstOrNull { it.isNotBlank() }
+            }.getOrNull()?.trim() ?: return null
+            if (!firstLine.startsWith("gitdir:", ignoreCase = true)) return null
+            val rawGitDir = firstLine.substringAfter(':').trim()
+            if (rawGitDir.isEmpty()) return null
+            val parsedPath = runCatching { Path.of(rawGitDir) }.getOrNull() ?: return null
+            val gitDir = if (parsedPath.isAbsolute) parsedPath.normalize() else repoRoot.resolve(parsedPath).normalize()
+            val commonDirFile = gitDir.resolve("commondir")
+            val commonGitDir = if (Files.isRegularFile(commonDirFile)) {
+                val rawCommon = runCatching {
+                    Files.readString(commonDirFile, StandardCharsets.UTF_8).trim()
+                }.getOrNull().orEmpty()
+                if (rawCommon.isNotEmpty()) {
+                    val commonPath = runCatching { Path.of(rawCommon) }.getOrNull()
+                    if (commonPath != null) {
+                        if (commonPath.isAbsolute) commonPath.normalize() else gitDir.resolve(commonPath).normalize()
+                    } else {
+                        gitDir
+                    }
+                } else {
+                    gitDir
+                }
+            } else {
+                gitDir
+            }
+            return gitDir to commonGitDir
+        }
+        return null
+    }
+
+    /**
+     * Fast, subprocess-free disk probe of a repository's sparse-checkout state for instant
+     * context-menu visibility checks (before or alongside the authoritative `git` cache).
+     */
+    fun readDiskSparseState(repoRoot: Path): QuickSparseState? {
+        val (gitDir, commonGitDir) = resolveGitDirs(repoRoot) ?: return null
+
+        var sparseCheckout: Boolean? = null
+        var sparseCheckoutCone: Boolean? = null
+
+        val configFiles = LinkedHashSet<Path>()
+        configFiles.add(commonGitDir.resolve("config"))
+        if (gitDir != commonGitDir) {
+            configFiles.add(gitDir.resolve("config"))
+        }
+        configFiles.add(gitDir.resolve("config.worktree"))
+
+        for (cfgFile in configFiles) {
+            if (!Files.isRegularFile(cfgFile)) continue
+            val content = runCatching { Files.readString(cfgFile, StandardCharsets.UTF_8) }.getOrNull() ?: continue
+            val parsed = parseGitConfigCoreSparse(content)
+            parsed.sparseCheckout?.let { sparseCheckout = it }
+            parsed.sparseCheckoutCone?.let { sparseCheckoutCone = it }
+        }
+
+        if (sparseCheckout != true) {
+            return QuickSparseState.DISABLED
+        }
+        if (sparseCheckoutCone == false) {
+            return QuickSparseState.NON_CONE
+        }
+
+        val sparseFile = gitDir.resolve("info").resolve("sparse-checkout")
+        if (!Files.isRegularFile(sparseFile)) {
+            return QuickSparseState(SparseRepoMode.CONE, ConeSelectionState.EMPTY)
+        }
+        val lines = runCatching { Files.readAllLines(sparseFile, StandardCharsets.UTF_8) }.getOrNull()
+            ?: return null
+        val activeRoots = parseConeSparseCheckoutFile(lines) ?: return QuickSparseState.NON_CONE
+        return QuickSparseState(SparseRepoMode.CONE, ConeSelectionState.fromRoots(activeRoots))
+    }
+
+    /**
+     * Extracts genuine Git `warning:` lines from stderr so notifications can display them
+     * cleanly without false positives from filenames containing the word `warning`.
+     */
+    fun extractWarningLines(stderr: String): List<String> {
+        if (stderr.isBlank()) return emptyList()
+        return stderr.lineSequence()
+            .map { it.trim() }
+            .filter { it.isNotEmpty() && WARNING_LINE_REGEX.matches(it) }
+            .distinct()
+            .toList()
+    }
+
+    private fun unescapeConePath(raw: String): String? {
+        val sb = StringBuilder(raw.length)
+        var i = 0
+        while (i < raw.length) {
+            val ch = raw[i]
+            if (ch == '\\' && i + 1 < raw.length) {
+                sb.append(raw[i + 1])
+                i += 2
+            } else if (ch == '*' || ch == '?' || ch == '[' || ch == ']') {
+                // Unescaped glob metacharacter -> non-cone pattern.
+                return null
+            } else {
+                sb.append(ch)
+                i++
+            }
+        }
+        return sb.toString()
+    }
+
+    private fun stripConfigComment(raw: String): String {
+        var inQuotes = false
+        var escaped = false
+        for (i in raw.indices) {
+            val ch = raw[i]
+            if (escaped) {
+                escaped = false
+                continue
+            }
+            if (ch == '\\' && inQuotes) {
+                escaped = true
+                continue
+            }
+            if (ch == '"') {
+                inQuotes = !inQuotes
+                continue
+            }
+            if (!inQuotes && (ch == '#' || ch == ';')) {
+                return raw.substring(0, i)
+            }
+        }
+        return raw
     }
 }

@@ -50,6 +50,20 @@ data class SparseRepoSnapshot(
     val activeConePaths: Set<String>,
 )
 
+/**
+ * Lightweight sparse-checkout state for instant context-menu availability checks
+ * without requiring a full `git ls-tree` snapshot.
+ */
+data class QuickSparseState(
+    val mode: SparseRepoMode,
+    val activeCone: ConeSelectionState,
+) {
+    companion object {
+        val DISABLED = QuickSparseState(SparseRepoMode.DISABLED, ConeSelectionState.EMPTY)
+        val NON_CONE = QuickSparseState(SparseRepoMode.NON_CONE, ConeSelectionState.EMPTY)
+    }
+}
+
 data class DirtyFileEntry(
     val statusCode: String,
     val path: String,
